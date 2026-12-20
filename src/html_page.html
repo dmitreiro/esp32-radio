@@ -18,16 +18,20 @@
             background-color: #121212;
             color: white;
         }
-        .volume-container, .radio-container {
+        .slider-container, .radio-container {
             text-align: center;
             margin-top: 20px;
             width: 100%;
+        }
+        .slider {
+            width: 100%;
+            max-width: 300px;
         }
         .value {
             margin-top: 10px;
             font-size: 1.2em;
         }
-        .radio-buttons button, .volume-buttons button, .custom-stream button {
+        .radio-buttons button, .custom-stream button {
             margin: 5px;
             padding: 10px 20px;
             font-size: 1em;
@@ -42,10 +46,10 @@
             background-color: green;
             color: white;
         }
-        .radio-buttons button:hover, .volume-buttons button:hover, .custom-stream button:hover {
+        .radio-buttons button:hover, .custom-stream button:hover {
             background-color: #444;
         }
-        .radio-buttons button:active, .volume-buttons button:active, .custom-stream button:active {
+        .radio-buttons button:active, .custom-stream button:active {
             transform: scale(0.95);
         }
         .custom-stream {
@@ -83,13 +87,10 @@
     </style>
 </head>
 <body>
-    <div class="volume-container">
+    <div class="slider-container">
         <h1>Volume</h1>
-        <div class="volume-buttons">
-            <button onclick="changeVolume(-5)">-</button>
-            <button onclick="changeVolume(5)">+</button>
-        </div>
-        <div class="value"><span id="volumeValue">50</span>%</div>
+        <input type="range" min="0" max="100" value="20" class="slider" id="mySlider">
+        <div class="value"><span id="sliderValue">20</span>%</div>
     </div>
     <div class="radio-container">
         <h2>Radio</h2>
@@ -106,7 +107,8 @@
     </div>
 
     <script>
-        const volumeValue = document.getElementById('volumeValue');
+        const slider = document.getElementById('mySlider');
+        const output = document.getElementById('sliderValue');
 
         const buttons = {
             radio1: document.getElementById('radio1Btn'),
@@ -127,16 +129,6 @@
             await fetch(`/setVolume?value=${value}`);
         }
 
-        // Function to change volume
-        async function changeVolume(change) {
-            let currentVolume = parseInt(volumeValue.textContent);
-            let newVolume = currentVolume + change;
-            if (newVolume < 0) newVolume = 0;
-            if (newVolume > 100) newVolume = 100;
-            volumeValue.textContent = newVolume;
-            await setVolume(newVolume);
-        }
-
         // Function to set the radio stream on the server
         async function setStream(stream) {
             await fetch(`/setStream?radio=${stream}`);
@@ -145,7 +137,8 @@
 
         // Function to apply custom stream
         async function applyCustomStream() {
-            const customStream = document.getElementById('customStream').value;
+            const customStream = document.getElementById('customStream').value.trim();
+            if (!customStream) return;
             await fetch(`/setCustomStream?link=${encodeURIComponent(customStream)}`);
             updateActiveButton(null);
         }
@@ -161,10 +154,37 @@
             }
         }
 
-        // Initialize volume with current value
+        let volumeTimeout = null;
+        let lastSentVolume = null;
+
+        // Initialize slider with current volume
         getVolume().then(volume => {
-            volumeValue.textContent = volume;
+            slider.value = volume;
+            output.textContent = volume;
+            lastSentVolume = String(volume);
         });
+
+        slider.oninput = function() {
+            const val = this.value;
+            output.textContent = val;
+            clearTimeout(volumeTimeout);
+            volumeTimeout = setTimeout(() => {
+                if (val !== lastSentVolume) {
+                    lastSentVolume = val;
+                    setVolume(val);
+                }
+            }, 150);
+        };
+
+        slider.onchange = function() {
+            clearTimeout(volumeTimeout);
+            const val = this.value;
+            output.textContent = val;
+            if (val !== lastSentVolume) {
+                lastSentVolume = val;
+                setVolume(val);
+            }
+        };
 
         // Fetch the current stream from the server on load
         async function getCurrentStream() {

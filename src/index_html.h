@@ -92,7 +92,7 @@ const char index_html[] PROGMEM = R"rawliteral(
     <div class="slider-container">
         <h1>Volume</h1>
         <input type="range" min="0" max="100" value="20" class="slider" id="mySlider">
-        <div class="value"><span id="sliderValue">50</span>%</div>
+        <div class="value"><span id="sliderValue">20</span>%</div>
     </div>
     <div class="radio-container">
         <h2>Radio</h2>
@@ -139,7 +139,8 @@ const char index_html[] PROGMEM = R"rawliteral(
 
         // Function to apply custom stream
         async function applyCustomStream() {
-            const customStream = document.getElementById('customStream').value;
+            const customStream = document.getElementById('customStream').value.trim();
+            if (!customStream) return;
             await fetch(`/setCustomStream?link=${encodeURIComponent(customStream)}`);
             updateActiveButton(null);
         }
@@ -155,16 +156,37 @@ const char index_html[] PROGMEM = R"rawliteral(
             }
         }
 
+        let volumeTimeout = null;
+        let lastSentVolume = null;
+
         // Initialize slider with current volume
         getVolume().then(volume => {
             slider.value = volume;
-            output.innerHTML = volume;
+            output.textContent = volume;
+            lastSentVolume = String(volume);
         });
 
         slider.oninput = function() {
-            output.innerHTML = this.value;
-            setVolume(this.value);
-        }
+            const val = this.value;
+            output.textContent = val;
+            clearTimeout(volumeTimeout);
+            volumeTimeout = setTimeout(() => {
+                if (val !== lastSentVolume) {
+                    lastSentVolume = val;
+                    setVolume(val);
+                }
+            }, 150);
+        };
+
+        slider.onchange = function() {
+            clearTimeout(volumeTimeout);
+            const val = this.value;
+            output.textContent = val;
+            if (val !== lastSentVolume) {
+                lastSentVolume = val;
+                setVolume(val);
+            }
+        };
 
         // Fetch the current stream from the server on load
         async function getCurrentStream() {
