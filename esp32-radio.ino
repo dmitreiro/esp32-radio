@@ -13,7 +13,6 @@
 
 // volume control
 #define VOLUME_CONTROL_STEPS  100
-#define VOLUME  14
 
 // define pins for buttons
 #define CHAN_UP_PIN         5   // increases channel number
@@ -23,7 +22,7 @@
 #define DEBOUNCE_TIME 50        // button debounce time
 
 // stream channels
-#define NUMBER_OF_CHANNELS  4   // this should match the number of URLs found in the connect() function below
+#define NUMBER_OF_CHANNELS  4   // this should match the number of URLs found in getChannelUrl() below
 #define START_CHAN 1         // starting channel
 
 // create buttons
@@ -38,23 +37,8 @@ AsyncWebServer server(80);
 // Create audio object
 Audio audio;
 
-// Auxiliar variables to store the current output state
-String output26State = "off";
-String output27State = "off";
-
-// Current time
-unsigned long currentTime = millis();
-// Previous time
-unsigned long previousTime = 0; 
-// Define timeout time in milliseconds (example: 2000ms = 2s)
-const long timeoutTime = 2000;
-
 int currentChannelNumber = START_CHAN; // starts channel list at 1
-
-int initPotVol;
 int sliderVol = volume;
-int potVol;
-int setpointVol;
 
 // Radio stream links
 String currentStream = "";
@@ -83,7 +67,7 @@ void setupAudio(){
   volume = constrain(volume, 0, VOLUME_CONTROL_STEPS);
   audio.setVolumeSteps(VOLUME_CONTROL_STEPS);
   audio.setVolume(volume);
-  Serial.print("Inital volume set at ");
+  Serial.print("Initial volume set at ");
   Serial.print(volume);
   Serial.println("%");
 }
