@@ -58,6 +58,20 @@ int setpointVol;
 
 // Radio stream links
 String currentStream = "";
+String pendingStream = "";
+bool streamChangeRequested = false;
+bool webVolumeChanged = false;
+SemaphoreHandle_t stateMutex = nullptr;
+
+const char* getChannelUrl(int channel) {
+  switch (channel) {
+    case 1: return radio1;
+    case 2: return radio2;
+    case 3: return radio3;
+    case 4: return radio4;
+    default: return nullptr;
+  }
+}
 
 void setupAudio(){
   Serial.println("Setting I2S output pins and initial volume level...");
@@ -75,27 +89,22 @@ void setupAudio(){
 
 // radio streams
 void connect(Audio *audio, int channel) {
-  switch (channel){
-    case 1:
-    (*audio).connecttohost(radio1);
-    break;
-		
-    case 2:
-    (*audio).connecttohost(radio2);
-    break;
-    
-    case 3:
-    (*audio).connecttohost(radio3);
-    break;
-  
-    case 4:
-    (*audio).connecttohost(radio4);
-    break;
+  const char* url = getChannelUrl(channel);
+  if (url == nullptr) {
+    return;
   }
+  if (stateMutex != nullptr && xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
+    currentStream = url;
+    xSemaphoreGive(stateMutex);
+  } else {
+    currentStream = url;
+  }
+  (*audio).connecttohost(url);
 }
 
 void setup() {
   Serial.begin(115200);
+  stateMutex = xSemaphoreCreateMutex();
   WiFi.begin(ssid, password);
   while (WiFi.status() != WL_CONNECTED) delay(1500);
 
@@ -129,50 +138,94 @@ void setup() {
 
   // Endpoint to get the current volume
   server.on("/getVolume", HTTP_GET, [](AsyncWebServerRequest *request){
-    String json = "{\"volume\":" + String(volume) + "}";
+    int currentVol = volume;
+    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
+      currentVol = webVolumeChanged ? sliderVol : volume;
+      xSemaphoreGive(stateMutex);
+    }
+    String json = "{\"volume\":" + String(currentVol) + "}";
     request->send(200, "application/json", json);
   });
 
   // Endpoint to set the volume
   server.on("/setVolume", HTTP_GET, [](AsyncWebServerRequest *request){
-    if (request->hasParam("value")) {
-      sliderVol = request->getParam("value")->value().toInt();
-      //audio.setVolume(volume);
-      //Serial.println("Volume set to: " + String(volume));
+    if (!request->hasParam("value")) {
+      request->send(400, "text/plain", "Missing value");
+      return;
     }
+    int requestedVol = request->getParam("value")->value().toInt();
+    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
+      sliderVol = requestedVol;
+      webVolumeChanged = true;
+      xSemaphoreGive(stateMutex);
+    }
+    Serial.println("Web volume set to: " + String(requestedVol));
     request->send(200, "text/plain", "OK");
   });
 
   // Endpoint to set the radio stream
   server.on("/setStream", HTTP_GET, [](AsyncWebServerRequest *request){
-    if (request->hasParam("radio")) {
-      String radio = request->getParam("radio")->value();
-      if (radio == "radio1") currentStream = radio1;
-      else if (radio == "radio2") currentStream = radio2;
-      else if (radio == "radio3") currentStream = radio3;
-      else if (radio == "radio4") currentStream = radio4;
-      Serial.println("Current stream set to: " + currentStream);
+    if (!request->hasParam("radio")) {
+      request->send(400, "text/plain", "Missing radio");
+      return;
     }
+    String radio = request->getParam("radio")->value();
+    int channel = 0;
+    if (radio == "radio1") channel = 1;
+    else if (radio == "radio2") channel = 2;
+    else if (radio == "radio3") channel = 3;
+    else if (radio == "radio4") channel = 4;
+
+    const char* url = getChannelUrl(channel);
+    if (url == nullptr) {
+      request->send(400, "text/plain", "Invalid radio");
+      return;
+    }
+
+    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
+      pendingStream = url;
+      currentChannelNumber = channel;
+      streamChangeRequested = true;
+      xSemaphoreGive(stateMutex);
+    }
+    Serial.println("Current stream set to: " + String(url));
     request->send(200, "text/plain", "OK");
   });
 
   // Endpoint to set custom stream
   server.on("/setCustomStream", HTTP_GET, [](AsyncWebServerRequest *request){
-    if (request->hasParam("link")) {
-      currentStream = request->getParam("link")->value();
-      Serial.println("Current stream set to: " + currentStream);
+    if (!request->hasParam("link")) {
+      request->send(400, "text/plain", "Missing link");
+      return;
     }
+    String link = request->getParam("link")->value();
+    link.trim();
+    if (link.length() == 0) {
+      request->send(400, "text/plain", "Empty link");
+      return;
+    }
+
+    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
+      pendingStream = link;
+      streamChangeRequested = true;
+      xSemaphoreGive(stateMutex);
+    }
+    Serial.println("Current stream set to: " + link);
     request->send(200, "text/plain", "OK");
   });
 
   // Endpoint to get the current stream
   server.on("/getCurrentStream", HTTP_GET, [](AsyncWebServerRequest *request){
+    String activeStream = "";
+    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
+      activeStream = streamChangeRequested ? pendingStream : currentStream;
+      xSemaphoreGive(stateMutex);
+    }
     String json = "{\"currentStream\":\"";
-    if (currentStream == radio1) json += "radio1";
-    else if (currentStream == radio2) json += "radio2";
-    else if (currentStream == radio3) json += "radio3";
-    else if (currentStream == radio4) json += "radio4";
-    else json += "";
+    if (activeStream == radio1) json += "radio1";
+    else if (activeStream == radio2) json += "radio2";
+    else if (activeStream == radio3) json += "radio3";
+    else if (activeStream == radio4) json += "radio4";
     json += "\"}";
     request->send(200, "application/json", json);
   });
@@ -182,6 +235,23 @@ void setup() {
 }
 
 void loop() {
+  bool hasNewWebStream = false;
+  String newStream = "";
+
+  if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
+    if (webVolumeChanged) {
+      volume = sliderVol;
+      webVolumeChanged = false;
+    }
+    if (streamChangeRequested) {
+      newStream = pendingStream;
+      currentStream = pendingStream;
+      streamChangeRequested = false;
+      hasNewWebStream = true;
+    }
+    xSemaphoreGive(stateMutex);
+  }
+
   audio.setVolume(volume);
 
   bool changingChannels = false;
@@ -194,35 +264,55 @@ void loop() {
   if (upChanBtn.isReleased()) {
 		Serial.println("Up channel button pressed");
     changingChannels = true;
-    currentChannelNumber = currentChannelNumber + 1;
-    if (currentChannelNumber > NUMBER_OF_CHANNELS){
-      currentChannelNumber = 1;
+    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
+      currentChannelNumber = currentChannelNumber + 1;
+      if (currentChannelNumber > NUMBER_OF_CHANNELS){
+        currentChannelNumber = 1;
+      }
+      xSemaphoreGive(stateMutex);
     }
   }
 
   if (downChanBtn.isReleased()) { 
     Serial.println("Down channel button pressed");
     changingChannels = true;
-    currentChannelNumber = currentChannelNumber - 1;
-    if (currentChannelNumber < 1){
-      currentChannelNumber = NUMBER_OF_CHANNELS;
+    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
+      currentChannelNumber = currentChannelNumber - 1;
+      if (currentChannelNumber < 1){
+        currentChannelNumber = NUMBER_OF_CHANNELS;
+      }
+      xSemaphoreGive(stateMutex);
     }
 	}
 
   if (upVolBtn.isReleased()) {
 		Serial.println("Up volume button pressed");
-    volume = volume + 3;
+    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
+      volume = volume + 3;
+      xSemaphoreGive(stateMutex);
+    }
   }
 
   if (downVolBtn.isReleased()) { 
     Serial.println("Down volume button pressed");
-    volume = volume - 3;
+    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
+      volume = volume - 3;
+      xSemaphoreGive(stateMutex);
+    }
 	}
 
   if (changingChannels){
+    int targetChannel = START_CHAN;
+    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
+      targetChannel = currentChannelNumber;
+      xSemaphoreGive(stateMutex);
+    }
     Serial.print("Playing Channel #");
-    Serial.println(currentChannelNumber);
-    connect(&audio, currentChannelNumber);
+    Serial.println(targetChannel);
+    connect(&audio, targetChannel);
+  } else if (hasNewWebStream) {
+    Serial.println("Playing stream: " + newStream);
+    audio.connecttohost(newStream.c_str());
   }
 
   audio.loop();
