@@ -80,6 +80,7 @@ void setupAudio(){
   audio.setPinout(I2S_BCLK, I2S_LRC, I2S_DOUT);
 
   //set the initial volume level
+  volume = constrain(volume, 0, VOLUME_CONTROL_STEPS);
   audio.setVolumeSteps(VOLUME_CONTROL_STEPS);
   audio.setVolume(volume);
   Serial.print("Inital volume set at ");
@@ -153,7 +154,7 @@ void setup() {
       request->send(400, "text/plain", "Missing value");
       return;
     }
-    int requestedVol = request->getParam("value")->value().toInt();
+    int requestedVol = constrain(request->getParam("value")->value().toInt(), 0, VOLUME_CONTROL_STEPS);
     if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
       sliderVol = requestedVol;
       webVolumeChanged = true;
@@ -235,12 +236,18 @@ void setup() {
 }
 
 void loop() {
+  bool volumeUpdated = false;
+  int targetVolume = volume;
   bool hasNewWebStream = false;
   String newStream = "";
 
   if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
     if (webVolumeChanged) {
-      volume = sliderVol;
+      if (sliderVol != volume) {
+        volume = sliderVol;
+        volumeUpdated = true;
+      }
+      targetVolume = volume;
       webVolumeChanged = false;
     }
     if (streamChangeRequested) {
@@ -251,8 +258,6 @@ void loop() {
     }
     xSemaphoreGive(stateMutex);
   }
-
-  audio.setVolume(volume);
 
   bool changingChannels = false;
 
@@ -288,7 +293,12 @@ void loop() {
   if (upVolBtn.isReleased()) {
 		Serial.println("Up volume button pressed");
     if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
-      volume = volume + 3;
+      int newVolume = constrain(volume + 3, 0, VOLUME_CONTROL_STEPS);
+      if (newVolume != volume) {
+        volume = newVolume;
+        targetVolume = volume;
+        volumeUpdated = true;
+      }
       xSemaphoreGive(stateMutex);
     }
   }
@@ -296,10 +306,22 @@ void loop() {
   if (downVolBtn.isReleased()) { 
     Serial.println("Down volume button pressed");
     if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
-      volume = volume - 3;
+      int newVolume = constrain(volume - 3, 0, VOLUME_CONTROL_STEPS);
+      if (newVolume != volume) {
+        volume = newVolume;
+        targetVolume = volume;
+        volumeUpdated = true;
+      }
       xSemaphoreGive(stateMutex);
     }
 	}
+
+  if (volumeUpdated) {
+    audio.setVolume(targetVolume);
+    Serial.print("Volume set to ");
+    Serial.print(targetVolume);
+    Serial.println("%");
+  }
 
   if (changingChannels){
     int targetChannel = START_CHAN;
