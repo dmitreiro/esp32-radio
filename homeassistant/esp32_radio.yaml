@@ -63,6 +63,43 @@ input_select:
       - radio3
       - radio4
 
+script:
+  esp32_radio_cmd:
+    alias: ESP32 Radio Command
+    mode: queued
+    sequence:
+      - choose:
+          - conditions: "{{ cmd == 'play' }}"
+            sequence:
+              - action: rest_command.esp32_radio_play
+          - conditions: "{{ cmd == 'stop' }}"
+            sequence:
+              - action: rest_command.esp32_radio_stop
+          - conditions: "{{ cmd == 'toggle' }}"
+            sequence:
+              - action: rest_command.esp32_radio_toggle
+          - conditions: "{{ cmd == 'next' }}"
+            sequence:
+              - action: rest_command.esp32_radio_next
+          - conditions: "{{ cmd == 'prev' }}"
+            sequence:
+              - action: rest_command.esp32_radio_prev
+          - conditions: "{{ cmd == 'set_volume' }}"
+            sequence:
+              - action: rest_command.esp32_radio_set_volume
+                data:
+                  volume: "{{ volume }}"
+          - conditions: "{{ cmd == 'set_stream' }}"
+            sequence:
+              - action: rest_command.esp32_radio_set_stream
+                data:
+                  radio: "{{ radio }}"
+      - delay:
+          milliseconds: 200
+      - action: homeassistant.update_entity
+        target:
+          entity_id: sensor.esp32_radio_status
+
 media_player:
   - platform: universal
     name: ESP32 Radio
@@ -74,59 +111,47 @@ media_player:
       source_list: input_select.esp32_radio_sources|options
     commands:
       turn_on:
-        - action: rest_command.esp32_radio_play
-        - action: homeassistant.update_entity
-          target:
-            entity_id: sensor.esp32_radio_status
+        action: script.esp32_radio_cmd
+        data:
+          cmd: play
       turn_off:
-        - action: rest_command.esp32_radio_stop
-        - action: homeassistant.update_entity
-          target:
-            entity_id: sensor.esp32_radio_status
+        action: script.esp32_radio_cmd
+        data:
+          cmd: stop
       media_play:
-        - action: rest_command.esp32_radio_play
-        - action: homeassistant.update_entity
-          target:
-            entity_id: sensor.esp32_radio_status
+        action: script.esp32_radio_cmd
+        data:
+          cmd: play
       media_stop:
-        - action: rest_command.esp32_radio_stop
-        - action: homeassistant.update_entity
-          target:
-            entity_id: sensor.esp32_radio_status
+        action: script.esp32_radio_cmd
+        data:
+          cmd: stop
       media_pause:
-        - action: rest_command.esp32_radio_stop
-        - action: homeassistant.update_entity
-          target:
-            entity_id: sensor.esp32_radio_status
+        action: script.esp32_radio_cmd
+        data:
+          cmd: stop
       media_play_pause:
-        - action: rest_command.esp32_radio_toggle
-        - action: homeassistant.update_entity
-          target:
-            entity_id: sensor.esp32_radio_status
+        action: script.esp32_radio_cmd
+        data:
+          cmd: toggle
       media_next_track:
-        - action: rest_command.esp32_radio_next
-        - action: homeassistant.update_entity
-          target:
-            entity_id: sensor.esp32_radio_status
+        action: script.esp32_radio_cmd
+        data:
+          cmd: next
       media_previous_track:
-        - action: rest_command.esp32_radio_prev
-        - action: homeassistant.update_entity
-          target:
-            entity_id: sensor.esp32_radio_status
+        action: script.esp32_radio_cmd
+        data:
+          cmd: prev
       volume_set:
-        - action: rest_command.esp32_radio_set_volume
-          data:
-            volume: "{{ (volume_level * 100) | round(0) | int }}"
-        - action: homeassistant.update_entity
-          target:
-            entity_id: sensor.esp32_radio_status
+        action: script.esp32_radio_cmd
+        data:
+          cmd: set_volume
+          volume: "{{ (volume_level * 100) | round(0) | int }}"
       select_source:
-        - action: rest_command.esp32_radio_set_stream
-          data:
-            radio: "{{ source }}"
-        - action: homeassistant.update_entity
-          target:
-            entity_id: sensor.esp32_radio_status
+        action: script.esp32_radio_cmd
+        data:
+          cmd: set_stream
+          radio: "{{ source }}"
 
 # Example automations to replace Tuya smart-plug scheduling:
 #
