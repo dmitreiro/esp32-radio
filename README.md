@@ -8,7 +8,7 @@ Originally based on pgiacalo's [ESP32 I2S WiFi Radio](https://github.com/pgiacal
 
 ## :open_book: Features
 
-- **Dual-Mode Operation (Wi-Fi Radio / Bluetooth Speaker):** Press the physical **Mode** button (GPIO 5) — or click **Bluetooth Mode** in Home Assistant — to switch between Wi-Fi Internet Radio and a standalone Bluetooth A2DP speaker (`ESP32 Radio`) via a ~2s reboot (runs exclusively so Wi-Fi and Bluetooth never compete for RAM or the 2.4 GHz radio).
+- **Dual-Mode Operation (Wi-Fi Radio / Bluetooth Speaker):** Always boots in **Wi-Fi Radio Mode** on power-on. Press the physical **Mode** button (GPIO 5) — or click **Bluetooth Mode** in Home Assistant — to switch to standalone Bluetooth A2DP speaker mode (`ESP32 Radio`) via a ~2s reboot (runs exclusively with a 16×512 I2S DMA buffer + APLL clock so Wi-Fi and Bluetooth never compete for RAM or the 2.4 GHz radio).
 - **Internet Radio Streaming:** Supports HTTP/HTTPS MP3, AAC, and `.pls` streams via `ESP32-audioI2S`.
 - **Home Assistant MQTT Auto-Discovery:** Automatically registers an **ESP32 Radio** device with:
   - **Controls:** Playback switch, Volume slider (`0–100%`), dynamic Station selector, Next/Previous Station buttons, **Bluetooth Mode** button, and one-off Custom Stream URL input.

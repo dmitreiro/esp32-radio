@@ -5,6 +5,7 @@
 #include <Audio.h>
 #include <BluetoothA2DPSink.h>
 #include <esp_bt.h>
+#include <esp_system.h>
 #include <ezButton.h>
 #include "src/config.h"
 
@@ -159,9 +160,15 @@ String stationCmdTopic(int channel, const char* field) {
 }
 
 void loadSettingsFromNVS() {
-  prefs.begin(NVS_NAMESPACE, true);
+  prefs.begin(NVS_NAMESPACE, false);
   uint8_t savedMode = prefs.getUChar("boot_mode", MODE_RADIO);
-  deviceMode = (savedMode == MODE_BLUETOOTH) ? MODE_BLUETOOTH : MODE_RADIO;
+  if (savedMode != MODE_RADIO) {
+    // Always clear pending Bluetooth boot flag so any power-cycle starts in Radio Mode
+    prefs.putUChar("boot_mode", static_cast<uint8_t>(MODE_RADIO));
+  }
+  deviceMode = (savedMode == MODE_BLUETOOTH && esp_reset_reason() == ESP_RST_SW)
+                   ? MODE_BLUETOOTH
+                   : MODE_RADIO;
   initialVolume = constrain(prefs.getInt("init_vol", DEFAULT_INITIAL_VOLUME), 0, VOLUME_CONTROL_STEPS);
   for (int i = 0; i < NUMBER_OF_CHANNELS; i++) {
     int ch = i + 1;
@@ -817,6 +824,28 @@ void setupBluetoothMode() {
   WiFi.mode(WIFI_OFF);
 
   a2dpSink = new BluetoothA2DPSink();
+  a2dpSink->set_task_core(1);
+  a2dpSink->set_task_priority(configMAX_PRIORITIES - 3);
+
+  // Larger I2S DMA buffer (16 x 512 frames = ~186 ms at 44.1 kHz, 16x default)
+  // plus APLL clock to eliminate Bluetooth A2DP dropouts and clock drift
+  i2s_config_t i2sConfig = {
+    .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX),
+    .sample_rate = 44100,
+    .bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT,
+    .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT,
+    .communication_format = (i2s_comm_format_t)I2S_COMM_FORMAT_STAND_I2S,
+    .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
+    .dma_buf_count = 16,
+    .dma_buf_len = 512,
+    .use_apll = true,
+    .tx_desc_auto_clear = true,
+    .fixed_mclk = 0,
+    .mclk_multiple = I2S_MCLK_MULTIPLE_DEFAULT,
+    .bits_per_chan = I2S_BITS_PER_CHAN_DEFAULT
+  };
+  a2dpSink->set_i2s_config(i2sConfig);
+
   i2s_pin_config_t pinConfig = {
     .mck_io_num = I2S_PIN_NO_CHANGE,
     .bck_io_num = I2S_BCLK,
