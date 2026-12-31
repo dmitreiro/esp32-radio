@@ -1,58 +1,31 @@
-# Home Assistant package for ESP32 Radio
+# Home Assistant package for ESP32 Radio (MQTT)
+#
+# Prerequisites:
+# 1. MQTT integration connected to your Mosquitto broker in Home Assistant.
+# 2. The ESP32 automatically publishes MQTT Discovery entities (Playback switch,
+#    Volume slider, Station selector, Next/Prev buttons, Custom Stream URL,
+#    WiFi Signal, and Free Heap) with zero YAML required.
+# 3. This package adds a unified `media_player.esp32_radio` entity on top of
+#    those MQTT topics so you can use a standard Media Control dashboard card
+#    and `media_player.*` automations.
 #
 # Setup:
-# 1. Replace `esp32-radio.local` with your ESP32's static IP if your HA host
-#    does not resolve mDNS (.local) hostnames (common in Docker setups).
-# 2. Save this file into your Home Assistant `packages/` folder (e.g.
-#    `/config/packages/esp32_radio.yaml`) and enable packages in
-#    `configuration.yaml`:
+# Save as `<ha-config>/packages/esp32_radio.yaml` and ensure `configuration.yaml`
+# contains:
 #
-#      homeassistant:
-#        packages: !include_dir_named packages
-#
-#    Or merge the top-level sections below directly into `configuration.yaml`.
+#   homeassistant:
+#     packages: !include_dir_named packages
 
-rest:
-  - resource: http://esp32-radio.local/status
-    scan_interval: 10
-    sensor:
-      - name: "ESP32 Radio Status"
-        unique_id: esp32_radio_status
-        value_template: "{{ value_json.state }}"
-        json_attributes:
-          - playing
-          - volume
-          - volume_level
-          - channel
-          - station
-          - stream
-          - ip
-
-rest_command:
-  esp32_radio_play:
-    url: http://esp32-radio.local/play
-    method: post
-  esp32_radio_stop:
-    url: http://esp32-radio.local/stop
-    method: post
-  esp32_radio_toggle:
-    url: http://esp32-radio.local/toggle
-    method: post
-  esp32_radio_next:
-    url: http://esp32-radio.local/next
-    method: post
-  esp32_radio_prev:
-    url: http://esp32-radio.local/prev
-    method: post
-  esp32_radio_set_volume:
-    url: "http://esp32-radio.local/setVolume?value={{ volume }}"
-    method: post
-  esp32_radio_set_stream:
-    url: "http://esp32-radio.local/setStream?radio={{ radio }}"
-    method: post
-  esp32_radio_set_custom_stream:
-    url: "http://esp32-radio.local/setCustomStream?link={{ link | urlencode }}"
-    method: post
+mqtt:
+  sensor:
+    - name: "ESP32 Radio Status"
+      unique_id: esp32_radio_status
+      state_topic: "esp32_radio/state"
+      value_template: "{{ value_json.state }}"
+      json_attributes_topic: "esp32_radio/state"
+      availability_topic: "esp32_radio/availability"
+      payload_available: "online"
+      payload_not_available: "offline"
 
 input_select:
   esp32_radio_sources:
@@ -62,43 +35,6 @@ input_select:
       - radio2
       - radio3
       - radio4
-
-script:
-  esp32_radio_cmd:
-    alias: ESP32 Radio Command
-    mode: queued
-    sequence:
-      - choose:
-          - conditions: "{{ cmd == 'play' }}"
-            sequence:
-              - action: rest_command.esp32_radio_play
-          - conditions: "{{ cmd == 'stop' }}"
-            sequence:
-              - action: rest_command.esp32_radio_stop
-          - conditions: "{{ cmd == 'toggle' }}"
-            sequence:
-              - action: rest_command.esp32_radio_toggle
-          - conditions: "{{ cmd == 'next' }}"
-            sequence:
-              - action: rest_command.esp32_radio_next
-          - conditions: "{{ cmd == 'prev' }}"
-            sequence:
-              - action: rest_command.esp32_radio_prev
-          - conditions: "{{ cmd == 'set_volume' }}"
-            sequence:
-              - action: rest_command.esp32_radio_set_volume
-                data:
-                  volume: "{{ volume }}"
-          - conditions: "{{ cmd == 'set_stream' }}"
-            sequence:
-              - action: rest_command.esp32_radio_set_stream
-                data:
-                  radio: "{{ radio }}"
-      - delay:
-          milliseconds: 200
-      - action: homeassistant.update_entity
-        target:
-          entity_id: sensor.esp32_radio_status
 
 media_player:
   - platform: universal
@@ -111,49 +47,57 @@ media_player:
       source_list: input_select.esp32_radio_sources|options
     commands:
       turn_on:
-        action: script.esp32_radio_cmd
+        action: mqtt.publish
         data:
-          cmd: play
+          topic: esp32_radio/cmd/playback
+          payload: play
       turn_off:
-        action: script.esp32_radio_cmd
+        action: mqtt.publish
         data:
-          cmd: stop
+          topic: esp32_radio/cmd/playback
+          payload: stop
       media_play:
-        action: script.esp32_radio_cmd
+        action: mqtt.publish
         data:
-          cmd: play
+          topic: esp32_radio/cmd/playback
+          payload: play
       media_stop:
-        action: script.esp32_radio_cmd
+        action: mqtt.publish
         data:
-          cmd: stop
+          topic: esp32_radio/cmd/playback
+          payload: stop
       media_pause:
-        action: script.esp32_radio_cmd
+        action: mqtt.publish
         data:
-          cmd: stop
+          topic: esp32_radio/cmd/playback
+          payload: stop
       media_play_pause:
-        action: script.esp32_radio_cmd
+        action: mqtt.publish
         data:
-          cmd: toggle
+          topic: esp32_radio/cmd/playback
+          payload: toggle
       media_next_track:
-        action: script.esp32_radio_cmd
+        action: mqtt.publish
         data:
-          cmd: next
+          topic: esp32_radio/cmd/playback
+          payload: next
       media_previous_track:
-        action: script.esp32_radio_cmd
+        action: mqtt.publish
         data:
-          cmd: prev
+          topic: esp32_radio/cmd/playback
+          payload: prev
       volume_set:
-        action: script.esp32_radio_cmd
+        action: mqtt.publish
         data:
-          cmd: set_volume
-          volume: "{{ (volume_level * 100) | round(0) | int }}"
+          topic: esp32_radio/cmd/volume
+          payload: "{{ (volume_level * 100) | round(0) | int }}"
       select_source:
-        action: script.esp32_radio_cmd
+        action: mqtt.publish
         data:
-          cmd: set_stream
-          radio: "{{ source }}"
+          topic: esp32_radio/cmd/station
+          payload: "{{ source }}"
 
-# Example automations to replace Tuya smart-plug scheduling:
+# Example automations (replace Tuya smart-plug scheduling):
 #
 # automation:
 #   - alias: "ESP32 Radio - Morning On"

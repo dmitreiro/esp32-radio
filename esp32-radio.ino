@@ -1,25 +1,35 @@
 #include <Arduino.h>
 #include <WiFi.h>
-#include <ESPmDNS.h>
+#include <PubSubClient.h>
 #include <Audio.h>
-#include <ESPAsyncWebServer.h>
 #include <ezButton.h>
-#include "src/index_html.h"
 #include "src/config.h"
 
-// network hostname / mDNS name (http://esp32-radio.local)
-#define HOSTNAME      "esp32-radio"
+// network hostname & MQTT identifiers
+#define HOSTNAME                 "esp32-radio"
+#define MQTT_BASE_TOPIC          "esp32_radio"
+#define MQTT_AVAIL_TOPIC         MQTT_BASE_TOPIC "/availability"
+#define MQTT_STATE_TOPIC         MQTT_BASE_TOPIC "/state"
+#define MQTT_CMD_PLAYBACK_TOPIC  MQTT_BASE_TOPIC "/cmd/playback"
+#define MQTT_CMD_VOLUME_TOPIC    MQTT_BASE_TOPIC "/cmd/volume"
+#define MQTT_CMD_STATION_TOPIC   MQTT_BASE_TOPIC "/cmd/station"
+#define MQTT_CMD_STREAM_TOPIC    MQTT_BASE_TOPIC "/cmd/stream"
+#define MQTT_BUFFER_SIZE         512
+#define MQTT_SOCKET_TIMEOUT_S    2
+#define MQTT_RECONNECT_MS        5000
+#define STATUS_HEARTBEAT_MS      60000
 
 // audio pins
-#define I2S_DOUT      25  // connect to DAC pin DIN
-#define I2S_BCLK      26  // connect to DAC pin BCK
-#define I2S_LRC       27  // connect to DAC pin LCK
+#define I2S_DOUT                 25  // connect to DAC pin DIN
+#define I2S_BCLK                 26  // connect to DAC pin BCK
+#define I2S_LRC                  27  // connect to DAC pin LCK
 
 // volume control
-#define VOLUME_CONTROL_STEPS  100
+#define VOLUME_CONTROL_STEPS     100
+#define VOLUME_BUTTON_STEP       3
 
 // audio buffering & reconnect tuning (tuned for non-PSRAM ESP32-WROOM)
-#define AUDIO_RAM_BUFFER_SIZE        32768  // 32 KB (2x default 16 KB; leaves contiguous heap for HTTPS TLS)
+#define AUDIO_RAM_BUFFER_SIZE        49152  // 48 KB (3x default 16 KB)
 #define HTTP_CONNECT_TIMEOUT_MS      1500   // default 250 ms is too aggressive
 #define SSL_CONNECT_TIMEOUT_MS       5000   // allow slower TLS handshakes
 #define STREAM_WATCHDOG_INTERVAL_MS  250
@@ -31,15 +41,15 @@
 #define WIFI_RECONNECT_INTERVAL_MS   10000
 
 // define pins for buttons
-#define CHAN_UP_PIN         5   // increases channel number
-#define CHAN_DOWN_PIN       17  // decreases channel number
-#define VOL_UP_PIN          16  // increases volume
-#define VOL_DOWN_PIN        4   // decreases volume
-#define DEBOUNCE_TIME 50        // button debounce time
+#define CHAN_UP_PIN              5   // increases channel number
+#define CHAN_DOWN_PIN            17  // decreases channel number
+#define VOL_UP_PIN               16  // increases volume
+#define VOL_DOWN_PIN             4   // decreases volume
+#define DEBOUNCE_TIME            50  // button debounce time
 
 // stream channels
-#define NUMBER_OF_CHANNELS  4   // this should match the number of URLs found in getChannelUrl() below
-#define START_CHAN 1         // starting channel
+#define NUMBER_OF_CHANNELS       4   // matches getChannelUrl() below
+#define START_CHAN               1   // starting channel
 
 // create buttons
 ezButton upChanBtn(CHAN_UP_PIN);
@@ -47,39 +57,41 @@ ezButton downChanBtn(CHAN_DOWN_PIN);
 ezButton upVolBtn(VOL_UP_PIN);
 ezButton downVolBtn(VOL_DOWN_PIN);
 
-// Create AsyncWebServer object on port 80
-AsyncWebServer server(80);
-
-// Create audio object
+// network, MQTT, and audio objects
+WiFiClient mqttNetClient;
+PubSubClient mqttClient(mqttNetClient);
 Audio audio;
-
-int currentChannelNumber = START_CHAN; // starts channel list at 1
-int sliderVol = volume;
 
 enum PlaybackCommand {
   CMD_NONE = 0,
   CMD_PLAY,
-  CMD_STOP
+  CMD_STOP,
+  CMD_TOGGLE,
+  CMD_NEXT,
+  CMD_PREV
 };
 
-// Radio stream state (shared between loop and AsyncWebServer via stateMutex)
+// Radio playback state (all accessed from loop())
+int currentChannelNumber = START_CHAN;
 String currentStream = "";
+bool isPlaying = false;
+
+// Pending commands queued by mqttCallback() for execution in loop()
+int pendingVolume = -1;
 String pendingStream = "";
 bool streamChangeRequested = false;
-bool webVolumeChanged = false;
-bool isPlaying = false;
 PlaybackCommand pendingCommand = CMD_NONE;
-volatile bool webStateDirty = false;
-SemaphoreHandle_t stateMutex = nullptr;
+bool stateDirty = false;
 
-// Loop-thread playback health & reconnect watchdog state
-bool desiredPlaying = false;
+// Stream health & reconnect watchdog state
 volatile bool streamLost = false;
 unsigned long lastWatchdogCheckMs = 0;
 unsigned long lastReconnectAttemptMs = 0;
 unsigned long reconnectDelayMs = STREAM_RECONNECT_INITIAL_MS;
 unsigned long streamHealthySinceMs = 0;
 unsigned long lastWifiReconnectMs = 0;
+unsigned long lastMqttReconnectMs = 0;
+unsigned long lastHeartbeatMs = 0;
 unsigned long slowStreamWindowStartMs = 0;
 uint8_t slowStreamCount = 0;
 
@@ -126,47 +138,6 @@ String escapeJson(const String& input) {
   return out;
 }
 
-const AsyncWebParameter* getRequestParam(AsyncWebServerRequest *request, const char *name) {
-  if (request->hasParam(name)) return request->getParam(name);
-  if (request->hasParam(name, true)) return request->getParam(name, true);
-  return nullptr;
-}
-
-String buildStatusJson() {
-  bool effectivePlaying = isPlaying;
-  int effectiveVolume = volume;
-  int effectiveChannel = currentChannelNumber;
-  String effectiveStream = currentStream;
-
-  if (stateMutex != nullptr && xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
-    effectiveVolume = webVolumeChanged ? sliderVol : volume;
-    effectiveChannel = currentChannelNumber;
-    effectiveStream = streamChangeRequested ? pendingStream : currentStream;
-    effectivePlaying = isPlaying;
-    if (streamChangeRequested || pendingCommand == CMD_PLAY) {
-      effectivePlaying = true;
-    } else if (pendingCommand == CMD_STOP) {
-      effectivePlaying = false;
-    }
-    xSemaphoreGive(stateMutex);
-  }
-
-  String station = getStationId(effectiveStream);
-  String json = "{";
-  json += "\"playing\":" + String(effectivePlaying ? "true" : "false") + ",";
-  json += "\"state\":\"" + String(effectivePlaying ? "playing" : "idle") + "\",";
-  json += "\"volume\":" + String(effectiveVolume) + ",";
-  json += "\"volume_level\":" + String(effectiveVolume / 100.0f, 2) + ",";
-  json += "\"channel\":" + String(effectiveChannel) + ",";
-  json += "\"station\":\"" + station + "\",";
-  json += "\"stream\":\"" + escapeJson(effectiveStream) + "\",";
-  json += "\"ip\":\"" + WiFi.localIP().toString() + "\",";
-  json += "\"rssi\":" + String(WiFi.RSSI()) + ",";
-  json += "\"free_heap\":" + String(ESP.getFreeHeap());
-  json += "}";
-  return json;
-}
-
 void resetReconnectWatchdog() {
   streamLost = false;
   reconnectDelayMs = STREAM_RECONNECT_INITIAL_MS;
@@ -176,7 +147,197 @@ void resetReconnectWatchdog() {
   slowStreamCount = 0;
 }
 
-void setupAudio(){
+void publishState() {
+  if (!mqttClient.connected()) {
+    return;
+  }
+  String station = getStationId(currentStream);
+  String json = "{";
+  json += "\"playing\":" + String(isPlaying ? "true" : "false") + ",";
+  json += "\"state\":\"" + String(isPlaying ? "playing" : "idle") + "\",";
+  json += "\"volume\":" + String(volume) + ",";
+  json += "\"volume_level\":" + String(volume / 100.0f, 2) + ",";
+  json += "\"channel\":" + String(currentChannelNumber) + ",";
+  json += "\"station\":\"" + station + "\",";
+  json += "\"stream\":\"" + escapeJson(currentStream) + "\",";
+  json += "\"ip\":\"" + WiFi.localIP().toString() + "\",";
+  json += "\"rssi\":" + String(WiFi.RSSI()) + ",";
+  json += "\"free_heap\":" + String(ESP.getFreeHeap());
+  json += "}";
+
+  mqttClient.publish(MQTT_STATE_TOPIC, json.c_str(), true);
+  lastHeartbeatMs = millis();
+  stateDirty = false;
+}
+
+void publishDiscoveryConfig(const char* component, const char* objectId, const String& extraFields) {
+  String topic = String("homeassistant/") + component + "/" + HOSTNAME + "_" + objectId + "/config";
+  String payload = "{";
+  payload += "\"uniq_id\":\"" HOSTNAME "_" + String(objectId) + "\",";
+  payload += "\"avty_t\":\"" MQTT_AVAIL_TOPIC "\",";
+  payload += extraFields + ",";
+  payload += "\"dev\":{\"ids\":[\"" HOSTNAME "\"],\"name\":\"ESP32 Radio\",\"mdl\":\"ESP32 I2S Radio\",\"mf\":\"DIY\"}";
+  payload += "}";
+  mqttClient.publish(topic.c_str(), payload.c_str(), true);
+}
+
+void publishHomeAssistantDiscovery() {
+  publishDiscoveryConfig(
+    "switch", "power",
+    "\"name\":\"Playback\","
+    "\"stat_t\":\"" MQTT_STATE_TOPIC "\","
+    "\"val_tpl\":\"{{ 'ON' if value_json.playing else 'OFF' }}\","
+    "\"cmd_t\":\"" MQTT_CMD_PLAYBACK_TOPIC "\","
+    "\"pl_on\":\"play\",\"pl_off\":\"stop\",\"ic\":\"mdi:radio\""
+  );
+
+  publishDiscoveryConfig(
+    "number", "volume",
+    "\"name\":\"Volume\","
+    "\"stat_t\":\"" MQTT_STATE_TOPIC "\","
+    "\"val_tpl\":\"{{ value_json.volume }}\","
+    "\"cmd_t\":\"" MQTT_CMD_VOLUME_TOPIC "\","
+    "\"min\":0,\"max\":100,\"step\":1,\"unit_of_meas\":\"%\",\"ic\":\"mdi:volume-high\""
+  );
+
+  publishDiscoveryConfig(
+    "select", "station",
+    "\"name\":\"Station\","
+    "\"stat_t\":\"" MQTT_STATE_TOPIC "\","
+    "\"val_tpl\":\"{{ value_json.station }}\","
+    "\"cmd_t\":\"" MQTT_CMD_STATION_TOPIC "\","
+    "\"ops\":[\"radio1\",\"radio2\",\"radio3\",\"radio4\"],\"ic\":\"mdi:radio-tower\""
+  );
+
+  publishDiscoveryConfig(
+    "button", "next",
+    "\"name\":\"Next Station\","
+    "\"cmd_t\":\"" MQTT_CMD_PLAYBACK_TOPIC "\","
+    "\"pl_prs\":\"next\",\"ic\":\"mdi:skip-next\""
+  );
+
+  publishDiscoveryConfig(
+    "button", "prev",
+    "\"name\":\"Previous Station\","
+    "\"cmd_t\":\"" MQTT_CMD_PLAYBACK_TOPIC "\","
+    "\"pl_prs\":\"prev\",\"ic\":\"mdi:skip-previous\""
+  );
+
+  publishDiscoveryConfig(
+    "text", "custom_stream",
+    "\"name\":\"Custom Stream URL\","
+    "\"stat_t\":\"" MQTT_STATE_TOPIC "\","
+    "\"val_tpl\":\"{{ value_json.stream }}\","
+    "\"cmd_t\":\"" MQTT_CMD_STREAM_TOPIC "\","
+    "\"ic\":\"mdi:web\""
+  );
+
+  publishDiscoveryConfig(
+    "sensor", "rssi",
+    "\"name\":\"WiFi Signal\","
+    "\"stat_t\":\"" MQTT_STATE_TOPIC "\","
+    "\"val_tpl\":\"{{ value_json.rssi }}\","
+    "\"dev_cla\":\"signal_strength\",\"unit_of_meas\":\"dBm\",\"ent_cat\":\"diagnostic\""
+  );
+
+  publishDiscoveryConfig(
+    "sensor", "free_heap",
+    "\"name\":\"Free Heap\","
+    "\"stat_t\":\"" MQTT_STATE_TOPIC "\","
+    "\"val_tpl\":\"{{ value_json.free_heap }}\","
+    "\"unit_of_meas\":\"B\",\"ic\":\"mdi:memory\",\"ent_cat\":\"diagnostic\""
+  );
+}
+
+void mqttCallback(char* topic, byte* payload, unsigned int length) {
+  String msg;
+  msg.reserve(length + 1);
+  for (unsigned int i = 0; i < length; i++) {
+    msg += (char)payload[i];
+  }
+  msg.trim();
+
+  if (strcmp(topic, MQTT_CMD_PLAYBACK_TOPIC) == 0) {
+    String lower = msg;
+    lower.toLowerCase();
+    if (lower == "play" || lower == "on") {
+      pendingCommand = CMD_PLAY;
+    } else if (lower == "stop" || lower == "pause" || lower == "off") {
+      streamChangeRequested = false;
+      pendingCommand = CMD_STOP;
+    } else if (lower == "toggle") {
+      pendingCommand = CMD_TOGGLE;
+    } else if (lower == "next") {
+      pendingCommand = CMD_NEXT;
+    } else if (lower == "prev" || lower == "previous") {
+      pendingCommand = CMD_PREV;
+    }
+  } else if (strcmp(topic, MQTT_CMD_VOLUME_TOPIC) == 0) {
+    if (msg.length() > 0) {
+      pendingVolume = constrain(msg.toInt(), 0, VOLUME_CONTROL_STEPS);
+    }
+  } else if (strcmp(topic, MQTT_CMD_STATION_TOPIC) == 0) {
+    int ch = parseRadioChannel(msg);
+    const char* url = getChannelUrl(ch);
+    if (url != nullptr) {
+      currentChannelNumber = ch;
+      pendingStream = url;
+      streamChangeRequested = true;
+      pendingCommand = CMD_NONE;
+    }
+  } else if (strcmp(topic, MQTT_CMD_STREAM_TOPIC) == 0) {
+    if (msg.length() > 0) {
+      pendingStream = msg;
+      streamChangeRequested = true;
+      pendingCommand = CMD_NONE;
+    }
+  }
+}
+
+bool connectMqtt() {
+  Serial.print("Connecting to MQTT broker ");
+  Serial.print(mqtt_host);
+  Serial.print(":");
+  Serial.println(mqtt_port);
+
+  bool connected = false;
+  if (mqtt_user != nullptr && strlen(mqtt_user) > 0) {
+    connected = mqttClient.connect(
+      HOSTNAME,
+      mqtt_user,
+      mqtt_password,
+      MQTT_AVAIL_TOPIC,
+      0,
+      true,
+      "offline"
+    );
+  } else {
+    connected = mqttClient.connect(
+      HOSTNAME,
+      MQTT_AVAIL_TOPIC,
+      0,
+      true,
+      "offline"
+    );
+  }
+
+  if (connected) {
+    Serial.println("MQTT connected");
+    mqttClient.publish(MQTT_AVAIL_TOPIC, "online", true);
+    mqttClient.subscribe(MQTT_CMD_PLAYBACK_TOPIC);
+    mqttClient.subscribe(MQTT_CMD_VOLUME_TOPIC);
+    mqttClient.subscribe(MQTT_CMD_STATION_TOPIC);
+    mqttClient.subscribe(MQTT_CMD_STREAM_TOPIC);
+    publishHomeAssistantDiscovery();
+    publishState();
+  } else {
+    Serial.print("MQTT connect failed, rc=");
+    Serial.println(mqttClient.state());
+  }
+  return connected;
+}
+
+void setupAudio() {
   Serial.println("Setting I2S output pins, audio buffer, and initial volume level...");
 
   // increase input buffer and connection timeouts before first connecttohost()
@@ -186,7 +347,7 @@ void setupAudio(){
   // configure the I2S output pins
   audio.setPinout(I2S_BCLK, I2S_LRC, I2S_DOUT);
 
-  //set the initial volume level
+  // set the initial volume level
   volume = constrain(volume, 0, VOLUME_CONTROL_STEPS);
   audio.setVolumeSteps(VOLUME_CONTROL_STEPS);
   audio.setVolume(volume);
@@ -195,28 +356,40 @@ void setupAudio(){
   Serial.println("%");
 }
 
-// radio streams
-void connect(Audio *audio, int channel) {
+void playStreamUrl(const String& url) {
+  if (url.length() == 0) {
+    return;
+  }
+  currentStream = url;
+  isPlaying = true;
+  resetReconnectWatchdog();
+  Serial.println("Playing stream: " + url);
+  audio.connecttohost(url.c_str());
+  stateDirty = true;
+}
+
+void connectChannel(int channel) {
   const char* url = getChannelUrl(channel);
   if (url == nullptr) {
     return;
   }
-  if (stateMutex != nullptr && xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
-    currentStream = url;
-    isPlaying = true;
-    xSemaphoreGive(stateMutex);
-  } else {
-    currentStream = url;
-    isPlaying = true;
-  }
-  desiredPlaying = true;
+  currentChannelNumber = channel;
+  Serial.print("Playing Channel #");
+  Serial.println(currentChannelNumber);
+  playStreamUrl(String(url));
+}
+
+void stopPlayback() {
+  Serial.println("Stopping playback");
+  audio.stopSong();
+  isPlaying = false;
   resetReconnectWatchdog();
-  (*audio).connecttohost(url);
+  stateDirty = true;
 }
 
 void setup() {
   Serial.begin(115200);
-  stateMutex = xSemaphoreCreateMutex();
+
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(HOSTNAME);
   WiFi.setAutoReconnect(true);
@@ -225,18 +398,12 @@ void setup() {
   while (WiFi.status() != WL_CONNECTED) delay(500);
   WiFi.setSleep(false); // keep modem sleep disabled to avoid audio dropouts
 
-  // Print the IP address and signal strength
   Serial.print("IP Address: ");
   Serial.println(WiFi.localIP());
   Serial.print("WiFi RSSI: ");
   Serial.print(WiFi.RSSI());
   Serial.println(" dBm");
 
-  if (MDNS.begin(HOSTNAME)) {
-    MDNS.addService("http", "tcp", 80);
-    Serial.println("mDNS responder started: http://" HOSTNAME ".local");
-  }
-  
   setupAudio();
   Serial.println("------- Audio Setup Complete -------");
 
@@ -252,386 +419,151 @@ void setup() {
   upVolBtn.setDebounceTime(DEBOUNCE_TIME);
   downVolBtn.setDebounceTime(DEBOUNCE_TIME);
 
-  Serial.print("Playing Channel #");
-  Serial.println(currentChannelNumber);
-  connect(&audio, START_CHAN);
+  // configure MQTT client
+  mqttClient.setServer(mqtt_host, mqtt_port);
+  mqttClient.setBufferSize(MQTT_BUFFER_SIZE);
+  mqttClient.setSocketTimeout(MQTT_SOCKET_TIMEOUT_S);
+  mqttClient.setCallback(mqttCallback);
 
-  // Serve the HTML page
-  server.on("/", HTTP_GET, [](AsyncWebServerRequest *request){
-    request->send_P(200, "text/html", index_html);
-  });
-
-  // Full status JSON endpoint (for Home Assistant & Web UI)
-  server.on("/status", HTTP_GET, [](AsyncWebServerRequest *request){
-    request->send(200, "application/json", buildStatusJson());
-  });
-
-  // Endpoint to start or resume playback (optionally accepting radio or link param)
-  server.on("/play", HTTP_GET | HTTP_POST, [](AsyncWebServerRequest *request){
-    const AsyncWebParameter* radioParam = getRequestParam(request, "radio");
-    const AsyncWebParameter* linkParam = getRequestParam(request, "link");
-
-    if (radioParam != nullptr) {
-      int channel = parseRadioChannel(radioParam->value());
-      const char* url = getChannelUrl(channel);
-      if (url == nullptr) {
-        request->send(400, "text/plain", "Invalid radio");
-        return;
-      }
-      if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
-        pendingStream = url;
-        currentChannelNumber = channel;
-        streamChangeRequested = true;
-        pendingCommand = CMD_NONE;
-        webStateDirty = true;
-        xSemaphoreGive(stateMutex);
-      }
-    } else if (linkParam != nullptr) {
-      String link = linkParam->value();
-      link.trim();
-      if (link.length() == 0) {
-        request->send(400, "text/plain", "Empty link");
-        return;
-      }
-      if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
-        pendingStream = link;
-        streamChangeRequested = true;
-        pendingCommand = CMD_NONE;
-        webStateDirty = true;
-        xSemaphoreGive(stateMutex);
-      }
-    } else {
-      if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
-        pendingCommand = CMD_PLAY;
-        webStateDirty = true;
-        xSemaphoreGive(stateMutex);
-      }
-    }
-    Serial.println("Playback start requested");
-    request->send(200, "application/json", buildStatusJson());
-  });
-
-  // Endpoint to stop playback
-  server.on("/stop", HTTP_GET | HTTP_POST, [](AsyncWebServerRequest *request){
-    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
-      streamChangeRequested = false;
-      pendingCommand = CMD_STOP;
-      webStateDirty = true;
-      xSemaphoreGive(stateMutex);
-    }
-    Serial.println("Playback stop requested");
-    request->send(200, "application/json", buildStatusJson());
-  });
-
-  // Endpoint to toggle play/stop
-  server.on("/toggle", HTTP_GET | HTTP_POST, [](AsyncWebServerRequest *request){
-    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
-      bool effectivePlaying = isPlaying;
-      if (streamChangeRequested || pendingCommand == CMD_PLAY) effectivePlaying = true;
-      else if (pendingCommand == CMD_STOP) effectivePlaying = false;
-
-      if (effectivePlaying) {
-        streamChangeRequested = false;
-        pendingCommand = CMD_STOP;
-      } else {
-        pendingCommand = CMD_PLAY;
-      }
-      webStateDirty = true;
-      xSemaphoreGive(stateMutex);
-    }
-    Serial.println("Playback toggle requested");
-    request->send(200, "application/json", buildStatusJson());
-  });
-
-  // Endpoint to switch to next preset channel
-  server.on("/next", HTTP_GET | HTTP_POST, [](AsyncWebServerRequest *request){
-    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
-      currentChannelNumber++;
-      if (currentChannelNumber > NUMBER_OF_CHANNELS) {
-        currentChannelNumber = 1;
-      }
-      const char* url = getChannelUrl(currentChannelNumber);
-      if (url != nullptr) {
-        pendingStream = url;
-        streamChangeRequested = true;
-        pendingCommand = CMD_NONE;
-        webStateDirty = true;
-      }
-      xSemaphoreGive(stateMutex);
-    }
-    Serial.println("Next channel requested");
-    request->send(200, "application/json", buildStatusJson());
-  });
-
-  // Endpoint to switch to previous preset channel
-  server.on("/prev", HTTP_GET | HTTP_POST, [](AsyncWebServerRequest *request){
-    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
-      currentChannelNumber--;
-      if (currentChannelNumber < 1) {
-        currentChannelNumber = NUMBER_OF_CHANNELS;
-      }
-      const char* url = getChannelUrl(currentChannelNumber);
-      if (url != nullptr) {
-        pendingStream = url;
-        streamChangeRequested = true;
-        pendingCommand = CMD_NONE;
-        webStateDirty = true;
-      }
-      xSemaphoreGive(stateMutex);
-    }
-    Serial.println("Previous channel requested");
-    request->send(200, "application/json", buildStatusJson());
-  });
-
-  // Endpoint to get the current volume
-  server.on("/getVolume", HTTP_GET, [](AsyncWebServerRequest *request){
-    int currentVol = volume;
-    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
-      currentVol = webVolumeChanged ? sliderVol : volume;
-      xSemaphoreGive(stateMutex);
-    }
-    String json = "{\"volume\":" + String(currentVol) + "}";
-    request->send(200, "application/json", json);
-  });
-
-  // Endpoint to set the volume
-  server.on("/setVolume", HTTP_GET | HTTP_POST, [](AsyncWebServerRequest *request){
-    const AsyncWebParameter* valueParam = getRequestParam(request, "value");
-    if (valueParam == nullptr) {
-      request->send(400, "text/plain", "Missing value");
-      return;
-    }
-    int requestedVol = constrain(valueParam->value().toInt(), 0, VOLUME_CONTROL_STEPS);
-    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
-      sliderVol = requestedVol;
-      webVolumeChanged = true;
-      webStateDirty = true;
-      xSemaphoreGive(stateMutex);
-    }
-    Serial.println("Web volume set to: " + String(requestedVol));
-    request->send(200, "application/json", buildStatusJson());
-  });
-
-  // Endpoint to set the radio stream
-  server.on("/setStream", HTTP_GET | HTTP_POST, [](AsyncWebServerRequest *request){
-    const AsyncWebParameter* radioParam = getRequestParam(request, "radio");
-    if (radioParam == nullptr) {
-      request->send(400, "text/plain", "Missing radio");
-      return;
-    }
-    int channel = parseRadioChannel(radioParam->value());
-    const char* url = getChannelUrl(channel);
-    if (url == nullptr) {
-      request->send(400, "text/plain", "Invalid radio");
-      return;
-    }
-
-    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
-      pendingStream = url;
-      currentChannelNumber = channel;
-      streamChangeRequested = true;
-      pendingCommand = CMD_NONE;
-      webStateDirty = true;
-      xSemaphoreGive(stateMutex);
-    }
-    Serial.println("Current stream set to: " + String(url));
-    request->send(200, "application/json", buildStatusJson());
-  });
-
-  // Endpoint to set custom stream
-  server.on("/setCustomStream", HTTP_GET | HTTP_POST, [](AsyncWebServerRequest *request){
-    const AsyncWebParameter* linkParam = getRequestParam(request, "link");
-    if (linkParam == nullptr) {
-      request->send(400, "text/plain", "Missing link");
-      return;
-    }
-    String link = linkParam->value();
-    link.trim();
-    if (link.length() == 0) {
-      request->send(400, "text/plain", "Empty link");
-      return;
-    }
-
-    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
-      pendingStream = link;
-      streamChangeRequested = true;
-      pendingCommand = CMD_NONE;
-      webStateDirty = true;
-      xSemaphoreGive(stateMutex);
-    }
-    Serial.println("Current stream set to: " + link);
-    request->send(200, "application/json", buildStatusJson());
-  });
-
-  // Endpoint to get the current stream
-  server.on("/getCurrentStream", HTTP_GET, [](AsyncWebServerRequest *request){
-    String activeStream = "";
-    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
-      activeStream = streamChangeRequested ? pendingStream : currentStream;
-      xSemaphoreGive(stateMutex);
-    }
-    String json = "{\"currentStream\":\"" + getStationId(activeStream) + "\"}";
-    request->send(200, "application/json", json);
-  });
-
-  // Start server
-  server.begin();
+  connectChannel(START_CHAN);
+  connectMqtt();
+  lastMqttReconnectMs = millis();
 }
 
 void loop() {
   audio.loop();
 
-  bool volumeUpdated = false;
-  int targetVolume = 0;
-  bool hasNewWebStream = false;
-  String newStream = "";
-  PlaybackCommand commandToRun = CMD_NONE;
+  unsigned long now = millis();
 
-  if (webStateDirty && xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
-    webStateDirty = false;
-    if (webVolumeChanged) {
-      if (sliderVol != volume) {
-        volume = sliderVol;
-        volumeUpdated = true;
-      }
-      targetVolume = volume;
-      webVolumeChanged = false;
+  // Keep MQTT alive without blocking playback
+  if (WiFi.status() == WL_CONNECTED) {
+    if (mqttClient.connected()) {
+      mqttClient.loop();
+    } else if (now - lastMqttReconnectMs >= MQTT_RECONNECT_MS) {
+      lastMqttReconnectMs = now;
+      connectMqtt();
     }
-    if (streamChangeRequested) {
-      newStream = pendingStream;
-      currentStream = pendingStream;
-      streamChangeRequested = false;
-      hasNewWebStream = true;
-    }
-    if (pendingCommand != CMD_NONE) {
-      commandToRun = pendingCommand;
-      pendingCommand = CMD_NONE;
-    }
-    xSemaphoreGive(stateMutex);
   }
 
+  // Handle physical buttons
   bool changingChannels = false;
+  bool volumeUpdated = false;
 
   upChanBtn.loop();
-	downChanBtn.loop();
+  downChanBtn.loop();
   upVolBtn.loop();
-	downVolBtn.loop();
+  downVolBtn.loop();
 
   if (upChanBtn.isReleased()) {
-		Serial.println("Up channel button pressed");
+    Serial.println("Up channel button pressed");
     changingChannels = true;
-    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
-      currentChannelNumber = currentChannelNumber + 1;
-      if (currentChannelNumber > NUMBER_OF_CHANNELS){
-        currentChannelNumber = 1;
-      }
-      xSemaphoreGive(stateMutex);
+    currentChannelNumber++;
+    if (currentChannelNumber > NUMBER_OF_CHANNELS) {
+      currentChannelNumber = 1;
     }
   }
 
-  if (downChanBtn.isReleased()) { 
+  if (downChanBtn.isReleased()) {
     Serial.println("Down channel button pressed");
     changingChannels = true;
-    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
-      currentChannelNumber = currentChannelNumber - 1;
-      if (currentChannelNumber < 1){
-        currentChannelNumber = NUMBER_OF_CHANNELS;
-      }
-      xSemaphoreGive(stateMutex);
+    currentChannelNumber--;
+    if (currentChannelNumber < 1) {
+      currentChannelNumber = NUMBER_OF_CHANNELS;
     }
-	}
+  }
 
   if (upVolBtn.isReleased()) {
-		Serial.println("Up volume button pressed");
-    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
-      int newVolume = constrain(volume + 3, 0, VOLUME_CONTROL_STEPS);
-      if (newVolume != volume) {
-        volume = newVolume;
-        targetVolume = volume;
-        volumeUpdated = true;
-      }
-      xSemaphoreGive(stateMutex);
+    Serial.println("Up volume button pressed");
+    int newVolume = constrain(volume + VOLUME_BUTTON_STEP, 0, VOLUME_CONTROL_STEPS);
+    if (newVolume != volume) {
+      volume = newVolume;
+      volumeUpdated = true;
     }
   }
 
-  if (downVolBtn.isReleased()) { 
+  if (downVolBtn.isReleased()) {
     Serial.println("Down volume button pressed");
-    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
-      int newVolume = constrain(volume - 3, 0, VOLUME_CONTROL_STEPS);
-      if (newVolume != volume) {
-        volume = newVolume;
-        targetVolume = volume;
-        volumeUpdated = true;
-      }
-      xSemaphoreGive(stateMutex);
+    int newVolume = constrain(volume - VOLUME_BUTTON_STEP, 0, VOLUME_CONTROL_STEPS);
+    if (newVolume != volume) {
+      volume = newVolume;
+      volumeUpdated = true;
     }
-	}
+  }
+
+  // Apply pending MQTT volume command
+  if (pendingVolume >= 0) {
+    if (pendingVolume != volume) {
+      volume = pendingVolume;
+      volumeUpdated = true;
+    }
+    pendingVolume = -1;
+  }
 
   if (volumeUpdated) {
-    audio.setVolume(targetVolume);
+    audio.setVolume(volume);
     Serial.print("Volume set to ");
-    Serial.print(targetVolume);
+    Serial.print(volume);
     Serial.println("%");
+    stateDirty = true;
   }
 
-  if (changingChannels){
-    int targetChannel = START_CHAN;
-    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
-      targetChannel = currentChannelNumber;
-      xSemaphoreGive(stateMutex);
-    }
-    Serial.print("Playing Channel #");
-    Serial.println(targetChannel);
-    connect(&audio, targetChannel);
-  } else if (commandToRun == CMD_STOP) {
-    Serial.println("Stopping playback");
-    audio.stopSong();
-    desiredPlaying = false;
-    resetReconnectWatchdog();
-    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
-      isPlaying = false;
-      xSemaphoreGive(stateMutex);
-    }
-  } else if (hasNewWebStream) {
-    Serial.println("Playing stream: " + newStream);
-    desiredPlaying = true;
-    resetReconnectWatchdog();
-    audio.connecttohost(newStream.c_str());
-    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
-      isPlaying = true;
-      xSemaphoreGive(stateMutex);
-    }
-  } else if (commandToRun == CMD_PLAY) {
-    String resumeStream = "";
-    int targetChannel = START_CHAN;
-    bool alreadyPlaying = false;
-    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
-      resumeStream = currentStream;
-      targetChannel = currentChannelNumber;
-      alreadyPlaying = isPlaying;
-      xSemaphoreGive(stateMutex);
-    }
-    desiredPlaying = true;
-    if (!alreadyPlaying || !audio.isRunning()) {
-      resetReconnectWatchdog();
-      if (resumeStream.length() > 0) {
-        Serial.println("Resuming stream: " + resumeStream);
-        audio.connecttohost(resumeStream.c_str());
-        if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
-          isPlaying = true;
-          xSemaphoreGive(stateMutex);
+  // Apply playback / station commands (physical buttons take precedence)
+  if (changingChannels) {
+    streamChangeRequested = false;
+    pendingCommand = CMD_NONE;
+    connectChannel(currentChannelNumber);
+  } else if (pendingCommand != CMD_NONE) {
+    PlaybackCommand cmd = pendingCommand;
+    pendingCommand = CMD_NONE;
+
+    switch (cmd) {
+      case CMD_STOP:
+        stopPlayback();
+        break;
+      case CMD_PLAY:
+        if (!isPlaying || !audio.isRunning()) {
+          if (currentStream.length() > 0) {
+            playStreamUrl(currentStream);
+          } else {
+            connectChannel(currentChannelNumber);
+          }
         }
-      } else {
-        Serial.print("Playing Channel #");
-        Serial.println(targetChannel);
-        connect(&audio, targetChannel);
-      }
+        break;
+      case CMD_TOGGLE:
+        if (isPlaying) {
+          stopPlayback();
+        } else if (currentStream.length() > 0) {
+          playStreamUrl(currentStream);
+        } else {
+          connectChannel(currentChannelNumber);
+        }
+        break;
+      case CMD_NEXT:
+        currentChannelNumber++;
+        if (currentChannelNumber > NUMBER_OF_CHANNELS) currentChannelNumber = 1;
+        connectChannel(currentChannelNumber);
+        break;
+      case CMD_PREV:
+        currentChannelNumber--;
+        if (currentChannelNumber < 1) currentChannelNumber = NUMBER_OF_CHANNELS;
+        connectChannel(currentChannelNumber);
+        break;
+      default:
+        break;
     }
+  } else if (streamChangeRequested) {
+    String nextUrl = pendingStream;
+    streamChangeRequested = false;
+    playStreamUrl(nextUrl);
+  }
+
+  // Publish state immediately on change, or periodically for diagnostics
+  if (stateDirty || (now - lastHeartbeatMs >= STATUS_HEARTBEAT_MS)) {
+    publishState();
   }
 
   // Stream health & auto-reconnect watchdog (throttled to avoid loop overhead)
-  unsigned long now = millis();
-  if (desiredPlaying && (now - lastWatchdogCheckMs >= STREAM_WATCHDOG_INTERVAL_MS)) {
+  if (isPlaying && (now - lastWatchdogCheckMs >= STREAM_WATCHDOG_INTERVAL_MS)) {
     lastWatchdogCheckMs = now;
 
     if (WiFi.status() != WL_CONNECTED) {
@@ -647,15 +579,9 @@ void loop() {
         lastReconnectAttemptMs = now;
         streamLost = false;
 
-        String targetUrl = "";
-        int fallbackChannel = START_CHAN;
-        if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
-          targetUrl = currentStream;
-          fallbackChannel = currentChannelNumber;
-          xSemaphoreGive(stateMutex);
-        }
+        String targetUrl = currentStream;
         if (targetUrl.length() == 0) {
-          const char* url = getChannelUrl(fallbackChannel);
+          const char* url = getChannelUrl(currentChannelNumber);
           if (url != nullptr) targetUrl = url;
         }
 
@@ -681,11 +607,11 @@ void loop() {
   }
 }
 
-void audio_info(const char *info){
+void audio_info(const char *info) {
   Serial.print("info        ");
   Serial.println(info);
 
-  if (desiredPlaying && strstr(info, "slow stream") != nullptr) {
+  if (isPlaying && strstr(info, "slow stream") != nullptr) {
     unsigned long now = millis();
     if (slowStreamWindowStartMs == 0 || (now - slowStreamWindowStartMs > SLOW_STREAM_WINDOW_MS)) {
       slowStreamWindowStartMs = now;
@@ -702,7 +628,7 @@ void audio_info(const char *info){
   }
 }
 
-void audio_eof_stream(const char *info){
+void audio_eof_stream(const char *info) {
   Serial.print("eof_stream  ");
   Serial.println(info);
   streamLost = true;
