@@ -33,7 +33,7 @@ const char index_html[] PROGMEM = R"rawliteral(
             margin-top: 10px;
             font-size: 1.2em;
         }
-        .radio-buttons button, .custom-stream button {
+        .radio-buttons button, .custom-stream button, .playback-controls button {
             margin: 5px;
             padding: 10px 20px;
             font-size: 1em;
@@ -48,10 +48,16 @@ const char index_html[] PROGMEM = R"rawliteral(
             background-color: green;
             color: white;
         }
-        .radio-buttons button:hover, .custom-stream button:hover {
+        .playback-controls button.playing {
+            background-color: #b71c1c;
+        }
+        .playback-controls button.stopped {
+            background-color: #2e7d32;
+        }
+        .radio-buttons button:hover, .custom-stream button:hover, .playback-controls button:hover {
             background-color: #444;
         }
-        .radio-buttons button:active, .custom-stream button:active {
+        .radio-buttons button:active, .custom-stream button:active, .playback-controls button:active {
             transform: scale(0.95);
         }
         .custom-stream {
@@ -96,6 +102,9 @@ const char index_html[] PROGMEM = R"rawliteral(
     </div>
     <div class="radio-container">
         <h2>Radio</h2>
+        <div class="playback-controls">
+            <button id="toggleBtn" onclick="togglePlayback()">Stop</button>
+        </div>
         <div class="radio-buttons">
             <button id="radio1Btn" onclick="setStream('radio1')">Radio 1</button>
             <button id="radio2Btn" onclick="setStream('radio2')">Radio 2</button>
@@ -111,6 +120,7 @@ const char index_html[] PROGMEM = R"rawliteral(
     <script>
         const slider = document.getElementById('mySlider');
         const output = document.getElementById('sliderValue');
+        const toggleBtn = document.getElementById('toggleBtn');
 
         const buttons = {
             radio1: document.getElementById('radio1Btn'),
@@ -119,30 +129,55 @@ const char index_html[] PROGMEM = R"rawliteral(
             radio4: document.getElementById('radio4Btn')
         };
 
-        // Function to get the current volume from the server
-        async function getVolume() {
-            const response = await fetch('/getVolume');
+        let volumeTimeout = null;
+        let lastSentVolume = null;
+        let isDraggingSlider = false;
+
+        function applyStatus(data) {
+            if (!isDraggingSlider && typeof data.volume === 'number') {
+                slider.value = data.volume;
+                output.textContent = data.volume;
+                lastSentVolume = String(data.volume);
+            }
+            updateActiveButton(data.playing ? data.station : null);
+            toggleBtn.textContent = data.playing ? 'Stop' : 'Play';
+            toggleBtn.classList.toggle('playing', !!data.playing);
+            toggleBtn.classList.toggle('stopped', !data.playing);
+        }
+
+        async function fetchStatus() {
+            const response = await fetch('/status');
             const data = await response.json();
-            return data.volume;
+            applyStatus(data);
+        }
+
+        async function togglePlayback() {
+            const response = await fetch('/toggle', { method: 'POST' });
+            const data = await response.json();
+            applyStatus(data);
         }
 
         // Function to set the volume on the server
         async function setVolume(value) {
-            await fetch(`/setVolume?value=${value}`);
+            const response = await fetch(`/setVolume?value=${value}`, { method: 'POST' });
+            const data = await response.json();
+            applyStatus(data);
         }
 
         // Function to set the radio stream on the server
         async function setStream(stream) {
-            await fetch(`/setStream?radio=${stream}`);
-            updateActiveButton(stream);
+            const response = await fetch(`/setStream?radio=${stream}`, { method: 'POST' });
+            const data = await response.json();
+            applyStatus(data);
         }
 
         // Function to apply custom stream
         async function applyCustomStream() {
             const customStream = document.getElementById('customStream').value.trim();
             if (!customStream) return;
-            await fetch(`/setCustomStream?link=${encodeURIComponent(customStream)}`);
-            updateActiveButton(null);
+            const response = await fetch(`/setCustomStream?link=${encodeURIComponent(customStream)}`, { method: 'POST' });
+            const data = await response.json();
+            applyStatus(data);
         }
 
         // Function to update the active button style
@@ -156,17 +191,8 @@ const char index_html[] PROGMEM = R"rawliteral(
             }
         }
 
-        let volumeTimeout = null;
-        let lastSentVolume = null;
-
-        // Initialize slider with current volume
-        getVolume().then(volume => {
-            slider.value = volume;
-            output.textContent = volume;
-            lastSentVolume = String(volume);
-        });
-
         slider.oninput = function() {
+            isDraggingSlider = true;
             const val = this.value;
             output.textContent = val;
             clearTimeout(volumeTimeout);
@@ -179,6 +205,7 @@ const char index_html[] PROGMEM = R"rawliteral(
         };
 
         slider.onchange = function() {
+            isDraggingSlider = false;
             clearTimeout(volumeTimeout);
             const val = this.value;
             output.textContent = val;
@@ -188,15 +215,9 @@ const char index_html[] PROGMEM = R"rawliteral(
             }
         };
 
-        // Fetch the current stream from the server on load
-        async function getCurrentStream() {
-            const response = await fetch('/getCurrentStream');
-            const data = await response.json();
-            updateActiveButton(data.currentStream);
-        }
-
-        // Initialize the current stream on page load
-        getCurrentStream();
+        // Initialize state on load and keep synced with Home Assistant / physical buttons
+        fetchStatus();
+        setInterval(fetchStatus, 5000);
     </script>
 </body>
 </html>

@@ -1,0 +1,157 @@
+# Home Assistant package for ESP32 Radio
+#
+# Setup:
+# 1. Replace `esp32-radio.local` with your ESP32's static IP if your HA host
+#    does not resolve mDNS (.local) hostnames (common in Docker setups).
+# 2. Save this file into your Home Assistant `packages/` folder (e.g.
+#    `/config/packages/esp32_radio.yaml`) and enable packages in
+#    `configuration.yaml`:
+#
+#      homeassistant:
+#        packages: !include_dir_named packages
+#
+#    Or merge the top-level sections below directly into `configuration.yaml`.
+
+rest:
+  - resource: http://esp32-radio.local/status
+    scan_interval: 10
+    sensor:
+      - name: "ESP32 Radio Status"
+        unique_id: esp32_radio_status
+        value_template: "{{ value_json.state }}"
+        json_attributes:
+          - playing
+          - volume
+          - volume_level
+          - channel
+          - station
+          - stream
+          - ip
+
+rest_command:
+  esp32_radio_play:
+    url: http://esp32-radio.local/play
+    method: post
+  esp32_radio_stop:
+    url: http://esp32-radio.local/stop
+    method: post
+  esp32_radio_toggle:
+    url: http://esp32-radio.local/toggle
+    method: post
+  esp32_radio_next:
+    url: http://esp32-radio.local/next
+    method: post
+  esp32_radio_prev:
+    url: http://esp32-radio.local/prev
+    method: post
+  esp32_radio_set_volume:
+    url: "http://esp32-radio.local/setVolume?value={{ volume }}"
+    method: post
+  esp32_radio_set_stream:
+    url: "http://esp32-radio.local/setStream?radio={{ radio }}"
+    method: post
+  esp32_radio_set_custom_stream:
+    url: "http://esp32-radio.local/setCustomStream?link={{ link | urlencode }}"
+    method: post
+
+input_select:
+  esp32_radio_sources:
+    name: ESP32 Radio Stations
+    options:
+      - radio1
+      - radio2
+      - radio3
+      - radio4
+
+media_player:
+  - platform: universal
+    name: ESP32 Radio
+    unique_id: esp32_radio_player
+    attributes:
+      state: sensor.esp32_radio_status
+      volume_level: sensor.esp32_radio_status|volume_level
+      source: sensor.esp32_radio_status|station
+      source_list: input_select.esp32_radio_sources|options
+    commands:
+      turn_on:
+        - action: rest_command.esp32_radio_play
+        - action: homeassistant.update_entity
+          target:
+            entity_id: sensor.esp32_radio_status
+      turn_off:
+        - action: rest_command.esp32_radio_stop
+        - action: homeassistant.update_entity
+          target:
+            entity_id: sensor.esp32_radio_status
+      media_play:
+        - action: rest_command.esp32_radio_play
+        - action: homeassistant.update_entity
+          target:
+            entity_id: sensor.esp32_radio_status
+      media_stop:
+        - action: rest_command.esp32_radio_stop
+        - action: homeassistant.update_entity
+          target:
+            entity_id: sensor.esp32_radio_status
+      media_pause:
+        - action: rest_command.esp32_radio_stop
+        - action: homeassistant.update_entity
+          target:
+            entity_id: sensor.esp32_radio_status
+      media_play_pause:
+        - action: rest_command.esp32_radio_toggle
+        - action: homeassistant.update_entity
+          target:
+            entity_id: sensor.esp32_radio_status
+      media_next_track:
+        - action: rest_command.esp32_radio_next
+        - action: homeassistant.update_entity
+          target:
+            entity_id: sensor.esp32_radio_status
+      media_previous_track:
+        - action: rest_command.esp32_radio_prev
+        - action: homeassistant.update_entity
+          target:
+            entity_id: sensor.esp32_radio_status
+      volume_set:
+        - action: rest_command.esp32_radio_set_volume
+          data:
+            volume: "{{ (volume_level * 100) | round(0) | int }}"
+        - action: homeassistant.update_entity
+          target:
+            entity_id: sensor.esp32_radio_status
+      select_source:
+        - action: rest_command.esp32_radio_set_stream
+          data:
+            radio: "{{ source }}"
+        - action: homeassistant.update_entity
+          target:
+            entity_id: sensor.esp32_radio_status
+
+# Example automations to replace Tuya smart-plug scheduling:
+#
+# automation:
+#   - alias: "ESP32 Radio - Morning On"
+#     trigger:
+#       - platform: time
+#         at: "07:30:00"
+#     action:
+#       - action: media_player.volume_set
+#         target:
+#           entity_id: media_player.esp32_radio
+#         data:
+#           volume_level: 0.20
+#       - action: media_player.select_source
+#         target:
+#           entity_id: media_player.esp32_radio
+#         data:
+#           source: radio1
+#
+#   - alias: "ESP32 Radio - Night Off"
+#     trigger:
+#       - platform: time
+#         at: "22:00:00"
+#     action:
+#       - action: media_player.turn_off
+#         target:
+#           entity_id: media_player.esp32_radio

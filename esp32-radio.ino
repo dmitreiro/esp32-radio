@@ -1,10 +1,14 @@
 #include <Arduino.h>
 #include <WiFi.h>
+#include <ESPmDNS.h>
 #include <Audio.h>
 #include <ESPAsyncWebServer.h>
 #include <ezButton.h>
 #include "src/index_html.h"
 #include "src/config.h"
+
+// network hostname / mDNS name (http://esp32-radio.local)
+#define HOSTNAME      "esp32-radio"
 
 // audio pins
 #define I2S_DOUT      25  // connect to DAC pin DIN
@@ -40,11 +44,19 @@ Audio audio;
 int currentChannelNumber = START_CHAN; // starts channel list at 1
 int sliderVol = volume;
 
-// Radio stream links
+enum PlaybackCommand {
+  CMD_NONE = 0,
+  CMD_PLAY,
+  CMD_STOP
+};
+
+// Radio stream state (shared between loop and AsyncWebServer via stateMutex)
 String currentStream = "";
 String pendingStream = "";
 bool streamChangeRequested = false;
 bool webVolumeChanged = false;
+bool isPlaying = false;
+PlaybackCommand pendingCommand = CMD_NONE;
 SemaphoreHandle_t stateMutex = nullptr;
 
 const char* getChannelUrl(int channel) {
@@ -55,6 +67,78 @@ const char* getChannelUrl(int channel) {
     case 4: return radio4;
     default: return nullptr;
   }
+}
+
+int parseRadioChannel(const String& radio) {
+  if (radio == "radio1") return 1;
+  if (radio == "radio2") return 2;
+  if (radio == "radio3") return 3;
+  if (radio == "radio4") return 4;
+  return 0;
+}
+
+String getStationId(const String& streamUrl) {
+  if (streamUrl == radio1) return "radio1";
+  if (streamUrl == radio2) return "radio2";
+  if (streamUrl == radio3) return "radio3";
+  if (streamUrl == radio4) return "radio4";
+  return "";
+}
+
+String escapeJson(const String& input) {
+  String out;
+  out.reserve(input.length() + 8);
+  for (size_t i = 0; i < input.length(); i++) {
+    char c = input.charAt(i);
+    switch (c) {
+      case '\\': out += "\\\\"; break;
+      case '"':  out += "\\\""; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:   out += c; break;
+    }
+  }
+  return out;
+}
+
+const AsyncWebParameter* getRequestParam(AsyncWebServerRequest *request, const char *name) {
+  if (request->hasParam(name)) return request->getParam(name);
+  if (request->hasParam(name, true)) return request->getParam(name, true);
+  return nullptr;
+}
+
+String buildStatusJson() {
+  bool effectivePlaying = isPlaying;
+  int effectiveVolume = volume;
+  int effectiveChannel = currentChannelNumber;
+  String effectiveStream = currentStream;
+
+  if (stateMutex != nullptr && xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
+    effectiveVolume = webVolumeChanged ? sliderVol : volume;
+    effectiveChannel = currentChannelNumber;
+    effectiveStream = streamChangeRequested ? pendingStream : currentStream;
+    effectivePlaying = isPlaying;
+    if (streamChangeRequested || pendingCommand == CMD_PLAY) {
+      effectivePlaying = true;
+    } else if (pendingCommand == CMD_STOP) {
+      effectivePlaying = false;
+    }
+    xSemaphoreGive(stateMutex);
+  }
+
+  String station = getStationId(effectiveStream);
+  String json = "{";
+  json += "\"playing\":" + String(effectivePlaying ? "true" : "false") + ",";
+  json += "\"state\":\"" + String(effectivePlaying ? "playing" : "idle") + "\",";
+  json += "\"volume\":" + String(effectiveVolume) + ",";
+  json += "\"volume_level\":" + String(effectiveVolume / 100.0f, 2) + ",";
+  json += "\"channel\":" + String(effectiveChannel) + ",";
+  json += "\"station\":\"" + station + "\",";
+  json += "\"stream\":\"" + escapeJson(effectiveStream) + "\",";
+  json += "\"ip\":\"" + WiFi.localIP().toString() + "\"";
+  json += "}";
+  return json;
 }
 
 void setupAudio(){
@@ -80,9 +164,11 @@ void connect(Audio *audio, int channel) {
   }
   if (stateMutex != nullptr && xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
     currentStream = url;
+    isPlaying = true;
     xSemaphoreGive(stateMutex);
   } else {
     currentStream = url;
+    isPlaying = true;
   }
   (*audio).connecttohost(url);
 }
@@ -90,12 +176,18 @@ void connect(Audio *audio, int channel) {
 void setup() {
   Serial.begin(115200);
   stateMutex = xSemaphoreCreateMutex();
+  WiFi.setHostname(HOSTNAME);
   WiFi.begin(ssid, password);
   while (WiFi.status() != WL_CONNECTED) delay(1500);
 
   // Print the IP address
   Serial.print("IP Address: ");
   Serial.println(WiFi.localIP());
+
+  if (MDNS.begin(HOSTNAME)) {
+    MDNS.addService("http", "tcp", 80);
+    Serial.println("mDNS responder started: http://" HOSTNAME ".local");
+  }
   
   setupAudio();
   Serial.println("------- Audio Setup Complete -------");
@@ -121,6 +213,121 @@ void setup() {
     request->send_P(200, "text/html", index_html);
   });
 
+  // Full status JSON endpoint (for Home Assistant & Web UI)
+  server.on("/status", HTTP_GET, [](AsyncWebServerRequest *request){
+    request->send(200, "application/json", buildStatusJson());
+  });
+
+  // Endpoint to start or resume playback (optionally accepting radio or link param)
+  server.on("/play", HTTP_GET | HTTP_POST, [](AsyncWebServerRequest *request){
+    const AsyncWebParameter* radioParam = getRequestParam(request, "radio");
+    const AsyncWebParameter* linkParam = getRequestParam(request, "link");
+
+    if (radioParam != nullptr) {
+      int channel = parseRadioChannel(radioParam->value());
+      const char* url = getChannelUrl(channel);
+      if (url == nullptr) {
+        request->send(400, "text/plain", "Invalid radio");
+        return;
+      }
+      if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
+        pendingStream = url;
+        currentChannelNumber = channel;
+        streamChangeRequested = true;
+        pendingCommand = CMD_NONE;
+        xSemaphoreGive(stateMutex);
+      }
+    } else if (linkParam != nullptr) {
+      String link = linkParam->value();
+      link.trim();
+      if (link.length() == 0) {
+        request->send(400, "text/plain", "Empty link");
+        return;
+      }
+      if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
+        pendingStream = link;
+        streamChangeRequested = true;
+        pendingCommand = CMD_NONE;
+        xSemaphoreGive(stateMutex);
+      }
+    } else {
+      if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
+        pendingCommand = CMD_PLAY;
+        xSemaphoreGive(stateMutex);
+      }
+    }
+    Serial.println("Playback start requested");
+    request->send(200, "application/json", buildStatusJson());
+  });
+
+  // Endpoint to stop playback
+  server.on("/stop", HTTP_GET | HTTP_POST, [](AsyncWebServerRequest *request){
+    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
+      streamChangeRequested = false;
+      pendingCommand = CMD_STOP;
+      xSemaphoreGive(stateMutex);
+    }
+    Serial.println("Playback stop requested");
+    request->send(200, "application/json", buildStatusJson());
+  });
+
+  // Endpoint to toggle play/stop
+  server.on("/toggle", HTTP_GET | HTTP_POST, [](AsyncWebServerRequest *request){
+    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
+      bool effectivePlaying = isPlaying;
+      if (streamChangeRequested || pendingCommand == CMD_PLAY) effectivePlaying = true;
+      else if (pendingCommand == CMD_STOP) effectivePlaying = false;
+
+      if (effectivePlaying) {
+        streamChangeRequested = false;
+        pendingCommand = CMD_STOP;
+      } else {
+        pendingCommand = CMD_PLAY;
+      }
+      xSemaphoreGive(stateMutex);
+    }
+    Serial.println("Playback toggle requested");
+    request->send(200, "application/json", buildStatusJson());
+  });
+
+  // Endpoint to switch to next preset channel
+  server.on("/next", HTTP_GET | HTTP_POST, [](AsyncWebServerRequest *request){
+    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
+      currentChannelNumber++;
+      if (currentChannelNumber > NUMBER_OF_CHANNELS) {
+        currentChannelNumber = 1;
+      }
+      const char* url = getChannelUrl(currentChannelNumber);
+      if (url != nullptr) {
+        pendingStream = url;
+        streamChangeRequested = true;
+        pendingCommand = CMD_NONE;
+      }
+      xSemaphoreGive(stateMutex);
+    }
+    Serial.println("Next channel requested");
+    request->send(200, "application/json", buildStatusJson());
+  });
+
+  // Endpoint to switch to previous preset channel
+  server.on("/prev", HTTP_GET | HTTP_POST, [](AsyncWebServerRequest *request){
+    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
+      currentChannelNumber--;
+      if (currentChannelNumber < 1) {
+        currentChannelNumber = NUMBER_OF_CHANNELS;
+      }
+      const char* url = getChannelUrl(currentChannelNumber);
+      if (url != nullptr) {
+        pendingStream = url;
+        streamChangeRequested = true;
+        pendingCommand = CMD_NONE;
+      }
+      xSemaphoreGive(stateMutex);
+    }
+    Serial.println("Previous channel requested");
+    request->send(200, "application/json", buildStatusJson());
+  });
+
   // Endpoint to get the current volume
   server.on("/getVolume", HTTP_GET, [](AsyncWebServerRequest *request){
     int currentVol = volume;
@@ -133,34 +340,30 @@ void setup() {
   });
 
   // Endpoint to set the volume
-  server.on("/setVolume", HTTP_GET, [](AsyncWebServerRequest *request){
-    if (!request->hasParam("value")) {
+  server.on("/setVolume", HTTP_GET | HTTP_POST, [](AsyncWebServerRequest *request){
+    const AsyncWebParameter* valueParam = getRequestParam(request, "value");
+    if (valueParam == nullptr) {
       request->send(400, "text/plain", "Missing value");
       return;
     }
-    int requestedVol = constrain(request->getParam("value")->value().toInt(), 0, VOLUME_CONTROL_STEPS);
+    int requestedVol = constrain(valueParam->value().toInt(), 0, VOLUME_CONTROL_STEPS);
     if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
       sliderVol = requestedVol;
       webVolumeChanged = true;
       xSemaphoreGive(stateMutex);
     }
     Serial.println("Web volume set to: " + String(requestedVol));
-    request->send(200, "text/plain", "OK");
+    request->send(200, "application/json", buildStatusJson());
   });
 
   // Endpoint to set the radio stream
-  server.on("/setStream", HTTP_GET, [](AsyncWebServerRequest *request){
-    if (!request->hasParam("radio")) {
+  server.on("/setStream", HTTP_GET | HTTP_POST, [](AsyncWebServerRequest *request){
+    const AsyncWebParameter* radioParam = getRequestParam(request, "radio");
+    if (radioParam == nullptr) {
       request->send(400, "text/plain", "Missing radio");
       return;
     }
-    String radio = request->getParam("radio")->value();
-    int channel = 0;
-    if (radio == "radio1") channel = 1;
-    else if (radio == "radio2") channel = 2;
-    else if (radio == "radio3") channel = 3;
-    else if (radio == "radio4") channel = 4;
-
+    int channel = parseRadioChannel(radioParam->value());
     const char* url = getChannelUrl(channel);
     if (url == nullptr) {
       request->send(400, "text/plain", "Invalid radio");
@@ -171,19 +374,21 @@ void setup() {
       pendingStream = url;
       currentChannelNumber = channel;
       streamChangeRequested = true;
+      pendingCommand = CMD_NONE;
       xSemaphoreGive(stateMutex);
     }
     Serial.println("Current stream set to: " + String(url));
-    request->send(200, "text/plain", "OK");
+    request->send(200, "application/json", buildStatusJson());
   });
 
   // Endpoint to set custom stream
-  server.on("/setCustomStream", HTTP_GET, [](AsyncWebServerRequest *request){
-    if (!request->hasParam("link")) {
+  server.on("/setCustomStream", HTTP_GET | HTTP_POST, [](AsyncWebServerRequest *request){
+    const AsyncWebParameter* linkParam = getRequestParam(request, "link");
+    if (linkParam == nullptr) {
       request->send(400, "text/plain", "Missing link");
       return;
     }
-    String link = request->getParam("link")->value();
+    String link = linkParam->value();
     link.trim();
     if (link.length() == 0) {
       request->send(400, "text/plain", "Empty link");
@@ -193,10 +398,11 @@ void setup() {
     if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
       pendingStream = link;
       streamChangeRequested = true;
+      pendingCommand = CMD_NONE;
       xSemaphoreGive(stateMutex);
     }
     Serial.println("Current stream set to: " + link);
-    request->send(200, "text/plain", "OK");
+    request->send(200, "application/json", buildStatusJson());
   });
 
   // Endpoint to get the current stream
@@ -206,12 +412,7 @@ void setup() {
       activeStream = streamChangeRequested ? pendingStream : currentStream;
       xSemaphoreGive(stateMutex);
     }
-    String json = "{\"currentStream\":\"";
-    if (activeStream == radio1) json += "radio1";
-    else if (activeStream == radio2) json += "radio2";
-    else if (activeStream == radio3) json += "radio3";
-    else if (activeStream == radio4) json += "radio4";
-    json += "\"}";
+    String json = "{\"currentStream\":\"" + getStationId(activeStream) + "\"}";
     request->send(200, "application/json", json);
   });
 
@@ -221,9 +422,10 @@ void setup() {
 
 void loop() {
   bool volumeUpdated = false;
-  int targetVolume = volume;
+  int targetVolume = 0;
   bool hasNewWebStream = false;
   String newStream = "";
+  PlaybackCommand commandToRun = CMD_NONE;
 
   if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
     if (webVolumeChanged) {
@@ -239,6 +441,10 @@ void loop() {
       currentStream = pendingStream;
       streamChangeRequested = false;
       hasNewWebStream = true;
+    }
+    if (pendingCommand != CMD_NONE) {
+      commandToRun = pendingCommand;
+      pendingCommand = CMD_NONE;
     }
     xSemaphoreGive(stateMutex);
   }
@@ -316,9 +522,44 @@ void loop() {
     Serial.print("Playing Channel #");
     Serial.println(targetChannel);
     connect(&audio, targetChannel);
+  } else if (commandToRun == CMD_STOP) {
+    Serial.println("Stopping playback");
+    audio.stopSong();
+    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
+      isPlaying = false;
+      xSemaphoreGive(stateMutex);
+    }
   } else if (hasNewWebStream) {
     Serial.println("Playing stream: " + newStream);
     audio.connecttohost(newStream.c_str());
+    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
+      isPlaying = true;
+      xSemaphoreGive(stateMutex);
+    }
+  } else if (commandToRun == CMD_PLAY) {
+    String resumeStream = "";
+    int targetChannel = START_CHAN;
+    bool alreadyPlaying = false;
+    if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
+      resumeStream = currentStream;
+      targetChannel = currentChannelNumber;
+      alreadyPlaying = isPlaying;
+      xSemaphoreGive(stateMutex);
+    }
+    if (!alreadyPlaying) {
+      if (resumeStream.length() > 0) {
+        Serial.println("Resuming stream: " + resumeStream);
+        audio.connecttohost(resumeStream.c_str());
+        if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
+          isPlaying = true;
+          xSemaphoreGive(stateMutex);
+        }
+      } else {
+        Serial.print("Playing Channel #");
+        Serial.println(targetChannel);
+        connect(&audio, targetChannel);
+      }
+    }
   }
 
   audio.loop();
