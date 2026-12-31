@@ -18,6 +18,18 @@
 // volume control
 #define VOLUME_CONTROL_STEPS  100
 
+// audio buffering & reconnect tuning (tuned for non-PSRAM ESP32-WROOM)
+#define AUDIO_RAM_BUFFER_SIZE        32768  // 32 KB (2x default 16 KB; leaves contiguous heap for HTTPS TLS)
+#define HTTP_CONNECT_TIMEOUT_MS      1500   // default 250 ms is too aggressive
+#define SSL_CONNECT_TIMEOUT_MS       5000   // allow slower TLS handshakes
+#define STREAM_WATCHDOG_INTERVAL_MS  250
+#define STREAM_RECONNECT_INITIAL_MS  3000
+#define STREAM_RECONNECT_MAX_MS      15000
+#define STREAM_STABLE_RESET_MS       15000
+#define SLOW_STREAM_WINDOW_MS        15000
+#define SLOW_STREAM_THRESHOLD        5      // reconnect if >=5 slow warnings within window
+#define WIFI_RECONNECT_INTERVAL_MS   10000
+
 // define pins for buttons
 #define CHAN_UP_PIN         5   // increases channel number
 #define CHAN_DOWN_PIN       17  // decreases channel number
@@ -57,7 +69,19 @@ bool streamChangeRequested = false;
 bool webVolumeChanged = false;
 bool isPlaying = false;
 PlaybackCommand pendingCommand = CMD_NONE;
+volatile bool webStateDirty = false;
 SemaphoreHandle_t stateMutex = nullptr;
+
+// Loop-thread playback health & reconnect watchdog state
+bool desiredPlaying = false;
+volatile bool streamLost = false;
+unsigned long lastWatchdogCheckMs = 0;
+unsigned long lastReconnectAttemptMs = 0;
+unsigned long reconnectDelayMs = STREAM_RECONNECT_INITIAL_MS;
+unsigned long streamHealthySinceMs = 0;
+unsigned long lastWifiReconnectMs = 0;
+unsigned long slowStreamWindowStartMs = 0;
+uint8_t slowStreamCount = 0;
 
 const char* getChannelUrl(int channel) {
   switch (channel) {
@@ -136,13 +160,28 @@ String buildStatusJson() {
   json += "\"channel\":" + String(effectiveChannel) + ",";
   json += "\"station\":\"" + station + "\",";
   json += "\"stream\":\"" + escapeJson(effectiveStream) + "\",";
-  json += "\"ip\":\"" + WiFi.localIP().toString() + "\"";
+  json += "\"ip\":\"" + WiFi.localIP().toString() + "\",";
+  json += "\"rssi\":" + String(WiFi.RSSI()) + ",";
+  json += "\"free_heap\":" + String(ESP.getFreeHeap());
   json += "}";
   return json;
 }
 
+void resetReconnectWatchdog() {
+  streamLost = false;
+  reconnectDelayMs = STREAM_RECONNECT_INITIAL_MS;
+  lastReconnectAttemptMs = millis();
+  streamHealthySinceMs = 0;
+  slowStreamWindowStartMs = 0;
+  slowStreamCount = 0;
+}
+
 void setupAudio(){
-  Serial.println("Setting I2S output pins and initial volume level...");
+  Serial.println("Setting I2S output pins, audio buffer, and initial volume level...");
+
+  // increase input buffer and connection timeouts before first connecttohost()
+  audio.setBufsize(AUDIO_RAM_BUFFER_SIZE, -1);
+  audio.setConnectionTimeout(HTTP_CONNECT_TIMEOUT_MS, SSL_CONNECT_TIMEOUT_MS);
 
   // configure the I2S output pins
   audio.setPinout(I2S_BCLK, I2S_LRC, I2S_DOUT);
@@ -170,19 +209,28 @@ void connect(Audio *audio, int channel) {
     currentStream = url;
     isPlaying = true;
   }
+  desiredPlaying = true;
+  resetReconnectWatchdog();
   (*audio).connecttohost(url);
 }
 
 void setup() {
   Serial.begin(115200);
   stateMutex = xSemaphoreCreateMutex();
+  WiFi.mode(WIFI_STA);
   WiFi.setHostname(HOSTNAME);
+  WiFi.setAutoReconnect(true);
+  WiFi.setSleep(false);
   WiFi.begin(ssid, password);
-  while (WiFi.status() != WL_CONNECTED) delay(1500);
+  while (WiFi.status() != WL_CONNECTED) delay(500);
+  WiFi.setSleep(false); // keep modem sleep disabled to avoid audio dropouts
 
-  // Print the IP address
+  // Print the IP address and signal strength
   Serial.print("IP Address: ");
   Serial.println(WiFi.localIP());
+  Serial.print("WiFi RSSI: ");
+  Serial.print(WiFi.RSSI());
+  Serial.println(" dBm");
 
   if (MDNS.begin(HOSTNAME)) {
     MDNS.addService("http", "tcp", 80);
@@ -235,6 +283,7 @@ void setup() {
         currentChannelNumber = channel;
         streamChangeRequested = true;
         pendingCommand = CMD_NONE;
+        webStateDirty = true;
         xSemaphoreGive(stateMutex);
       }
     } else if (linkParam != nullptr) {
@@ -248,11 +297,13 @@ void setup() {
         pendingStream = link;
         streamChangeRequested = true;
         pendingCommand = CMD_NONE;
+        webStateDirty = true;
         xSemaphoreGive(stateMutex);
       }
     } else {
       if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
         pendingCommand = CMD_PLAY;
+        webStateDirty = true;
         xSemaphoreGive(stateMutex);
       }
     }
@@ -265,6 +316,7 @@ void setup() {
     if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
       streamChangeRequested = false;
       pendingCommand = CMD_STOP;
+      webStateDirty = true;
       xSemaphoreGive(stateMutex);
     }
     Serial.println("Playback stop requested");
@@ -284,6 +336,7 @@ void setup() {
       } else {
         pendingCommand = CMD_PLAY;
       }
+      webStateDirty = true;
       xSemaphoreGive(stateMutex);
     }
     Serial.println("Playback toggle requested");
@@ -302,6 +355,7 @@ void setup() {
         pendingStream = url;
         streamChangeRequested = true;
         pendingCommand = CMD_NONE;
+        webStateDirty = true;
       }
       xSemaphoreGive(stateMutex);
     }
@@ -321,6 +375,7 @@ void setup() {
         pendingStream = url;
         streamChangeRequested = true;
         pendingCommand = CMD_NONE;
+        webStateDirty = true;
       }
       xSemaphoreGive(stateMutex);
     }
@@ -350,6 +405,7 @@ void setup() {
     if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
       sliderVol = requestedVol;
       webVolumeChanged = true;
+      webStateDirty = true;
       xSemaphoreGive(stateMutex);
     }
     Serial.println("Web volume set to: " + String(requestedVol));
@@ -375,6 +431,7 @@ void setup() {
       currentChannelNumber = channel;
       streamChangeRequested = true;
       pendingCommand = CMD_NONE;
+      webStateDirty = true;
       xSemaphoreGive(stateMutex);
     }
     Serial.println("Current stream set to: " + String(url));
@@ -399,6 +456,7 @@ void setup() {
       pendingStream = link;
       streamChangeRequested = true;
       pendingCommand = CMD_NONE;
+      webStateDirty = true;
       xSemaphoreGive(stateMutex);
     }
     Serial.println("Current stream set to: " + link);
@@ -421,13 +479,16 @@ void setup() {
 }
 
 void loop() {
+  audio.loop();
+
   bool volumeUpdated = false;
   int targetVolume = 0;
   bool hasNewWebStream = false;
   String newStream = "";
   PlaybackCommand commandToRun = CMD_NONE;
 
-  if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
+  if (webStateDirty && xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
+    webStateDirty = false;
     if (webVolumeChanged) {
       if (sliderVol != volume) {
         volume = sliderVol;
@@ -525,12 +586,16 @@ void loop() {
   } else if (commandToRun == CMD_STOP) {
     Serial.println("Stopping playback");
     audio.stopSong();
+    desiredPlaying = false;
+    resetReconnectWatchdog();
     if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
       isPlaying = false;
       xSemaphoreGive(stateMutex);
     }
   } else if (hasNewWebStream) {
     Serial.println("Playing stream: " + newStream);
+    desiredPlaying = true;
+    resetReconnectWatchdog();
     audio.connecttohost(newStream.c_str());
     if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
       isPlaying = true;
@@ -546,7 +611,9 @@ void loop() {
       alreadyPlaying = isPlaying;
       xSemaphoreGive(stateMutex);
     }
-    if (!alreadyPlaying) {
+    desiredPlaying = true;
+    if (!alreadyPlaying || !audio.isRunning()) {
+      resetReconnectWatchdog();
       if (resumeStream.length() > 0) {
         Serial.println("Resuming stream: " + resumeStream);
         audio.connecttohost(resumeStream.c_str());
@@ -562,10 +629,81 @@ void loop() {
     }
   }
 
-  audio.loop();
+  // Stream health & auto-reconnect watchdog (throttled to avoid loop overhead)
+  unsigned long now = millis();
+  if (desiredPlaying && (now - lastWatchdogCheckMs >= STREAM_WATCHDOG_INTERVAL_MS)) {
+    lastWatchdogCheckMs = now;
+
+    if (WiFi.status() != WL_CONNECTED) {
+      streamHealthySinceMs = 0;
+      if (now - lastWifiReconnectMs >= WIFI_RECONNECT_INTERVAL_MS) {
+        lastWifiReconnectMs = now;
+        Serial.println("WiFi disconnected -> reconnecting...");
+        WiFi.reconnect();
+      }
+    } else if (streamLost || !audio.isRunning()) {
+      streamHealthySinceMs = 0;
+      if (now - lastReconnectAttemptMs >= reconnectDelayMs) {
+        lastReconnectAttemptMs = now;
+        streamLost = false;
+
+        String targetUrl = "";
+        int fallbackChannel = START_CHAN;
+        if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
+          targetUrl = currentStream;
+          fallbackChannel = currentChannelNumber;
+          xSemaphoreGive(stateMutex);
+        }
+        if (targetUrl.length() == 0) {
+          const char* url = getChannelUrl(fallbackChannel);
+          if (url != nullptr) targetUrl = url;
+        }
+
+        if (targetUrl.length() > 0) {
+          Serial.print("Stream lost -> reconnecting (next retry in ");
+          Serial.print(reconnectDelayMs / 1000);
+          Serial.print("s): ");
+          Serial.println(targetUrl);
+          audio.stopSong();
+          audio.connecttohost(targetUrl.c_str());
+        }
+
+        reconnectDelayMs = min(reconnectDelayMs * 2, (unsigned long)STREAM_RECONNECT_MAX_MS);
+      }
+    } else {
+      if (streamHealthySinceMs == 0) {
+        streamHealthySinceMs = now;
+      } else if (reconnectDelayMs != STREAM_RECONNECT_INITIAL_MS &&
+                 (now - streamHealthySinceMs >= STREAM_STABLE_RESET_MS)) {
+        reconnectDelayMs = STREAM_RECONNECT_INITIAL_MS;
+      }
+    }
+  }
 }
 
 void audio_info(const char *info){
   Serial.print("info        ");
   Serial.println(info);
+
+  if (desiredPlaying && strstr(info, "slow stream") != nullptr) {
+    unsigned long now = millis();
+    if (slowStreamWindowStartMs == 0 || (now - slowStreamWindowStartMs > SLOW_STREAM_WINDOW_MS)) {
+      slowStreamWindowStartMs = now;
+      slowStreamCount = 1;
+    } else {
+      slowStreamCount++;
+      if (slowStreamCount >= SLOW_STREAM_THRESHOLD) {
+        Serial.println("Persistent slow stream detected -> scheduling reconnect");
+        slowStreamCount = 0;
+        slowStreamWindowStartMs = 0;
+        streamLost = true;
+      }
+    }
+  }
+}
+
+void audio_eof_stream(const char *info){
+  Serial.print("eof_stream  ");
+  Serial.println(info);
+  streamLost = true;
 }
