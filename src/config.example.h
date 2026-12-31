@@ -1,5 +1,8 @@
-// Copy this file to src/config.h and fill in your credentials & radio streams.
+// Copy this file to src/config.h and fill in your WiFi and MQTT credentials.
 // src/config.h is gitignored by src/.gitignore.
+//
+// Initial volume and radio stations (name + URL) are configured in Home Assistant
+// and persisted in the ESP32's NVS flash memory.
 #ifndef CONFIG_H
 #define CONFIG_H
 
@@ -12,14 +15,5 @@ const char* mqtt_host = "192.168.1.100";
 const int mqtt_port = 1883;
 const char* mqtt_user = "mqttuser";
 const char* mqtt_password = "YOUR_MQTT_PASSWORD";
-
-// Preset radio streams
-const char* radio1 = "https://corus.leanstream.co/CJKRFM-MP3";
-const char* radio2 = "http://1.fm/tunestream/hits2000/listen.pls";
-const char* radio3 = "https://webprod.sipse.com.mx:8080/kissfm/";
-const char* radio4 = "http://stream.regenbogen2.de/bawue/aac-64/";
-
-// Initial volume (0-100)
-int volume = 23;
 
 #endif // CONFIG_H

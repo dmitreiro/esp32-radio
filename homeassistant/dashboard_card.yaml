@@ -1,0 +1,46 @@
+# Ready-to-paste Home Assistant Dashboard Card (Lovelace Manual Card)
+#
+# In Home Assistant:
+# Edit Dashboard -> + Add Card -> Manual -> paste the YAML below -> Save.
+#
+# Any edits to Initial Volume or Station 1-4 Name / URL are immediately saved
+# in the ESP32's NVS flash memory and survive power cycles.
+
+type: vertical-stack
+cards:
+  - type: media-control
+    entity: media_player.esp32_radio
+  - type: entities
+    title: ESP32 Radio Settings
+    show_header_toggle: false
+    entities:
+      - entity: number.esp32_radio_initial_volume
+        name: Initial Volume (at boot)
+      - type: section
+        label: Station 1
+      - entity: text.esp32_radio_station_1_name
+        name: Name
+      - entity: text.esp32_radio_station_1_url
+        name: URL
+      - type: section
+        label: Station 2
+      - entity: text.esp32_radio_station_2_name
+        name: Name
+      - entity: text.esp32_radio_station_2_url
+        name: URL
+      - type: section
+        label: Station 3
+      - entity: text.esp32_radio_station_3_name
+        name: Name
+      - entity: text.esp32_radio_station_3_url
+        name: URL
+      - type: section
+        label: Station 4
+      - entity: text.esp32_radio_station_4_name
+        name: Name
+      - entity: text.esp32_radio_station_4_url
+        name: URL
+      - type: section
+        label: One-Off Stream
+      - entity: text.esp32_radio_custom_stream_url
+        name: Custom URL

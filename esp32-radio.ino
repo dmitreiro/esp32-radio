@@ -1,32 +1,40 @@
 #include <Arduino.h>
 #include <WiFi.h>
+#include <Preferences.h>
 #include <PubSubClient.h>
 #include <Audio.h>
 #include <ezButton.h>
 #include "src/config.h"
 
-// network hostname & MQTT identifiers
-#define HOSTNAME                 "esp32-radio"
-#define MQTT_BASE_TOPIC          "esp32_radio"
-#define MQTT_AVAIL_TOPIC         MQTT_BASE_TOPIC "/availability"
-#define MQTT_STATE_TOPIC         MQTT_BASE_TOPIC "/state"
-#define MQTT_CMD_PLAYBACK_TOPIC  MQTT_BASE_TOPIC "/cmd/playback"
-#define MQTT_CMD_VOLUME_TOPIC    MQTT_BASE_TOPIC "/cmd/volume"
-#define MQTT_CMD_STATION_TOPIC   MQTT_BASE_TOPIC "/cmd/station"
-#define MQTT_CMD_STREAM_TOPIC    MQTT_BASE_TOPIC "/cmd/stream"
-#define MQTT_BUFFER_SIZE         512
-#define MQTT_SOCKET_TIMEOUT_S    2
-#define MQTT_RECONNECT_MS        5000
-#define STATUS_HEARTBEAT_MS      60000
+// network hostname & MQTT topics
+#define HOSTNAME                     "esp32-radio"
+#define MQTT_BASE_TOPIC              "esp32_radio"
+#define MQTT_AVAIL_TOPIC             MQTT_BASE_TOPIC "/availability"
+#define MQTT_STATE_TOPIC             MQTT_BASE_TOPIC "/state"
+#define MQTT_CMD_PLAYBACK_TOPIC      MQTT_BASE_TOPIC "/cmd/playback"
+#define MQTT_CMD_VOLUME_TOPIC        MQTT_BASE_TOPIC "/cmd/volume"
+#define MQTT_CMD_STATION_TOPIC       MQTT_BASE_TOPIC "/cmd/station"
+#define MQTT_CMD_STREAM_TOPIC        MQTT_BASE_TOPIC "/cmd/stream"
+#define MQTT_CMD_CONFIG_WILDCARD     MQTT_BASE_TOPIC "/cmd/config/#"
+#define MQTT_CMD_INIT_VOL_TOPIC      MQTT_BASE_TOPIC "/cmd/config/initial_volume"
+#define MQTT_CFG_INIT_VOL_TOPIC      MQTT_BASE_TOPIC "/config/initial_volume"
+#define MQTT_BUFFER_SIZE             1024
+#define MQTT_SOCKET_TIMEOUT_S        2
+#define MQTT_RECONNECT_MS            5000
+#define STATUS_HEARTBEAT_MS          60000
+
+// NVS storage namespace
+#define NVS_NAMESPACE                "radio_cfg"
 
 // audio pins
-#define I2S_DOUT                 25  // connect to DAC pin DIN
-#define I2S_BCLK                 26  // connect to DAC pin BCK
-#define I2S_LRC                  27  // connect to DAC pin LCK
+#define I2S_DOUT                     25  // connect to DAC pin DIN
+#define I2S_BCLK                     26  // connect to DAC pin BCK
+#define I2S_LRC                      27  // connect to DAC pin LCK
 
 // volume control
-#define VOLUME_CONTROL_STEPS     100
-#define VOLUME_BUTTON_STEP       3
+#define VOLUME_CONTROL_STEPS         100
+#define DEFAULT_INITIAL_VOLUME       20
+#define VOLUME_BUTTON_STEP           3
 
 // audio buffering & reconnect tuning (tuned for non-PSRAM ESP32-WROOM)
 #define AUDIO_RAM_BUFFER_SIZE        49152  // 48 KB (3x default 16 KB)
@@ -41,15 +49,22 @@
 #define WIFI_RECONNECT_INTERVAL_MS   10000
 
 // define pins for buttons
-#define CHAN_UP_PIN              5   // increases channel number
-#define CHAN_DOWN_PIN            17  // decreases channel number
-#define VOL_UP_PIN               16  // increases volume
-#define VOL_DOWN_PIN             4   // decreases volume
-#define DEBOUNCE_TIME            50  // button debounce time
+#define CHAN_UP_PIN                  5   // increases channel number
+#define CHAN_DOWN_PIN                17  // decreases channel number
+#define VOL_UP_PIN                   16  // increases volume
+#define VOL_DOWN_PIN                 4   // decreases volume
+#define DEBOUNCE_TIME                50  // button debounce time
 
 // stream channels
-#define NUMBER_OF_CHANNELS       4   // matches getChannelUrl() below
-#define START_CHAN               1   // starting channel
+#define NUMBER_OF_CHANNELS           4
+#define START_CHAN                   1
+#define MAX_STATION_NAME_LEN         40
+#define MAX_STATION_URL_LEN          255
+
+struct RadioStation {
+  String name;
+  String url;
+};
 
 // create buttons
 ezButton upChanBtn(CHAN_UP_PIN);
@@ -57,7 +72,8 @@ ezButton downChanBtn(CHAN_DOWN_PIN);
 ezButton upVolBtn(VOL_UP_PIN);
 ezButton downVolBtn(VOL_DOWN_PIN);
 
-// network, MQTT, and audio objects
+// storage, network, MQTT, and audio objects
+Preferences prefs;
 WiFiClient mqttNetClient;
 PubSubClient mqttClient(mqttNetClient);
 Audio audio;
@@ -71,17 +87,30 @@ enum PlaybackCommand {
   CMD_PREV
 };
 
-// Radio playback state (all accessed from loop())
+// Persistent settings (loaded from NVS on boot, editable via Home Assistant MQTT)
+int initialVolume = DEFAULT_INITIAL_VOLUME;
+RadioStation stations[NUMBER_OF_CHANNELS];
+
+// Runtime playback state (all accessed from loop())
+int currentVolume = DEFAULT_INITIAL_VOLUME;
 int currentChannelNumber = START_CHAN;
 String currentStream = "";
 bool isPlaying = false;
 
-// Pending commands queued by mqttCallback() for execution in loop()
+// Pending playback commands queued by mqttCallback() for execution in loop()
 int pendingVolume = -1;
+int pendingChannel = 0;
 String pendingStream = "";
 bool streamChangeRequested = false;
 PlaybackCommand pendingCommand = CMD_NONE;
 bool stateDirty = false;
+
+// Pending config updates queued by mqttCallback() for NVS save + publish in loop()
+int pendingInitVolume = -1;
+bool hasPendingStationName[NUMBER_OF_CHANNELS] = {false, false, false, false};
+bool hasPendingStationUrl[NUMBER_OF_CHANNELS] = {false, false, false, false};
+String pendingStationName[NUMBER_OF_CHANNELS];
+String pendingStationUrl[NUMBER_OF_CHANNELS];
 
 // Stream health & reconnect watchdog state
 volatile bool streamLost = false;
@@ -95,30 +124,133 @@ unsigned long lastHeartbeatMs = 0;
 unsigned long slowStreamWindowStartMs = 0;
 uint8_t slowStreamCount = 0;
 
-const char* getChannelUrl(int channel) {
-  switch (channel) {
-    case 1: return radio1;
-    case 2: return radio2;
-    case 3: return radio3;
-    case 4: return radio4;
-    default: return nullptr;
+String defaultStationName(int channel) {
+  return "Station " + String(channel);
+}
+
+String nvsNameKey(int channel) {
+  return "s" + String(channel) + "_name";
+}
+
+String nvsUrlKey(int channel) {
+  return "s" + String(channel) + "_url";
+}
+
+String stationConfigTopic(int channel, const char* field) {
+  return String(MQTT_BASE_TOPIC "/config/station/") + String(channel) + "/" + field;
+}
+
+String stationCmdTopic(int channel, const char* field) {
+  return String(MQTT_BASE_TOPIC "/cmd/config/station/") + String(channel) + "/" + field;
+}
+
+void loadSettingsFromNVS() {
+  prefs.begin(NVS_NAMESPACE, true);
+  initialVolume = constrain(prefs.getInt("init_vol", DEFAULT_INITIAL_VOLUME), 0, VOLUME_CONTROL_STEPS);
+  for (int i = 0; i < NUMBER_OF_CHANNELS; i++) {
+    int ch = i + 1;
+    String savedName = prefs.getString(nvsNameKey(ch).c_str(), defaultStationName(ch));
+    savedName.trim();
+    if (savedName.length() == 0) {
+      savedName = defaultStationName(ch);
+    }
+    stations[i].name = savedName;
+    stations[i].url = prefs.getString(nvsUrlKey(ch).c_str(), "");
+    stations[i].url.trim();
+  }
+  prefs.end();
+
+  currentVolume = initialVolume;
+  Serial.print("Loaded initial volume from NVS: ");
+  Serial.print(initialVolume);
+  Serial.println("%");
+  for (int i = 0; i < NUMBER_OF_CHANNELS; i++) {
+    Serial.print("  Slot ");
+    Serial.print(i + 1);
+    Serial.print(": ");
+    Serial.print(stations[i].name);
+    Serial.print(" -> ");
+    Serial.println(stations[i].url.length() > 0 ? stations[i].url : "(not configured)");
   }
 }
 
-int parseRadioChannel(const String& radio) {
-  if (radio == "radio1") return 1;
-  if (radio == "radio2") return 2;
-  if (radio == "radio3") return 3;
-  if (radio == "radio4") return 4;
+void saveInitialVolumeToNVS(int val) {
+  prefs.begin(NVS_NAMESPACE, false);
+  prefs.putInt("init_vol", val);
+  prefs.end();
+}
+
+void saveStationNameToNVS(int channel, const String& name) {
+  prefs.begin(NVS_NAMESPACE, false);
+  prefs.putString(nvsNameKey(channel).c_str(), name);
+  prefs.end();
+}
+
+void saveStationUrlToNVS(int channel, const String& url) {
+  prefs.begin(NVS_NAMESPACE, false);
+  prefs.putString(nvsUrlKey(channel).c_str(), url);
+  prefs.end();
+}
+
+const String& getChannelUrl(int channel) {
+  static const String empty = "";
+  if (channel < 1 || channel > NUMBER_OF_CHANNELS) {
+    return empty;
+  }
+  return stations[channel - 1].url;
+}
+
+int parseStationSelection(const String& value) {
+  // Match configured station name (case-insensitive)
+  for (int i = 0; i < NUMBER_OF_CHANNELS; i++) {
+    if (stations[i].name.equalsIgnoreCase(value)) {
+      return i + 1;
+    }
+  }
+  // Also accept slot aliases ("1".."4" or "radio1".."radio4")
+  for (int i = 1; i <= NUMBER_OF_CHANNELS; i++) {
+    if (value == String(i) || value.equalsIgnoreCase("radio" + String(i))) {
+      return i;
+    }
+  }
   return 0;
 }
 
-String getStationId(const String& streamUrl) {
-  if (streamUrl == radio1) return "radio1";
-  if (streamUrl == radio2) return "radio2";
-  if (streamUrl == radio3) return "radio3";
-  if (streamUrl == radio4) return "radio4";
-  return "";
+int findStationSlotByUrl(const String& streamUrl) {
+  if (streamUrl.length() == 0) {
+    return 0;
+  }
+  for (int i = 0; i < NUMBER_OF_CHANNELS; i++) {
+    if (stations[i].url.length() > 0 && stations[i].url == streamUrl) {
+      return i + 1;
+    }
+  }
+  return 0;
+}
+
+int findNextConfiguredChannel(int fromChannel, int direction) {
+  int ch = fromChannel;
+  for (int step = 0; step < NUMBER_OF_CHANNELS; step++) {
+    ch += direction;
+    if (ch > NUMBER_OF_CHANNELS) ch = 1;
+    if (ch < 1) ch = NUMBER_OF_CHANNELS;
+    if (stations[ch - 1].url.length() > 0) {
+      return ch;
+    }
+  }
+  return 0;
+}
+
+int findFirstConfiguredChannel() {
+  if (stations[START_CHAN - 1].url.length() > 0) {
+    return START_CHAN;
+  }
+  for (int i = 0; i < NUMBER_OF_CHANNELS; i++) {
+    if (stations[i].url.length() > 0) {
+      return i + 1;
+    }
+  }
+  return 0;
 }
 
 String escapeJson(const String& input) {
@@ -138,6 +270,16 @@ String escapeJson(const String& input) {
   return out;
 }
 
+String buildStationsJsonArray() {
+  String arr = "[";
+  for (int i = 0; i < NUMBER_OF_CHANNELS; i++) {
+    if (i > 0) arr += ",";
+    arr += "\"" + escapeJson(stations[i].name) + "\"";
+  }
+  arr += "]";
+  return arr;
+}
+
 void resetReconnectWatchdog() {
   streamLost = false;
   reconnectDelayMs = STREAM_RECONNECT_INITIAL_MS;
@@ -151,14 +293,18 @@ void publishState() {
   if (!mqttClient.connected()) {
     return;
   }
-  String station = getStationId(currentStream);
+  int matchedSlot = findStationSlotByUrl(currentStream);
+  String stationName = (matchedSlot > 0) ? stations[matchedSlot - 1].name : "";
+
   String json = "{";
   json += "\"playing\":" + String(isPlaying ? "true" : "false") + ",";
   json += "\"state\":\"" + String(isPlaying ? "playing" : "idle") + "\",";
-  json += "\"volume\":" + String(volume) + ",";
-  json += "\"volume_level\":" + String(volume / 100.0f, 2) + ",";
+  json += "\"volume\":" + String(currentVolume) + ",";
+  json += "\"volume_level\":" + String(currentVolume / 100.0f, 2) + ",";
+  json += "\"initial_volume\":" + String(initialVolume) + ",";
   json += "\"channel\":" + String(currentChannelNumber) + ",";
-  json += "\"station\":\"" + station + "\",";
+  json += "\"station\":\"" + escapeJson(stationName) + "\",";
+  json += "\"stations\":" + buildStationsJsonArray() + ",";
   json += "\"stream\":\"" + escapeJson(currentStream) + "\",";
   json += "\"ip\":\"" + WiFi.localIP().toString() + "\",";
   json += "\"rssi\":" + String(WiFi.RSSI()) + ",";
@@ -170,6 +316,18 @@ void publishState() {
   stateDirty = false;
 }
 
+void publishAllConfigValues() {
+  if (!mqttClient.connected()) {
+    return;
+  }
+  mqttClient.publish(MQTT_CFG_INIT_VOL_TOPIC, String(initialVolume).c_str(), true);
+  for (int i = 0; i < NUMBER_OF_CHANNELS; i++) {
+    int ch = i + 1;
+    mqttClient.publish(stationConfigTopic(ch, "name").c_str(), stations[i].name.c_str(), true);
+    mqttClient.publish(stationConfigTopic(ch, "url").c_str(), stations[i].url.c_str(), true);
+  }
+}
+
 void publishDiscoveryConfig(const char* component, const char* objectId, const String& extraFields) {
   String topic = String("homeassistant/") + component + "/" + HOSTNAME + "_" + objectId + "/config";
   String payload = "{";
@@ -179,6 +337,17 @@ void publishDiscoveryConfig(const char* component, const char* objectId, const S
   payload += "\"dev\":{\"ids\":[\"" HOSTNAME "\"],\"name\":\"ESP32 Radio\",\"mdl\":\"ESP32 I2S Radio\",\"mf\":\"DIY\"}";
   payload += "}";
   mqttClient.publish(topic.c_str(), payload.c_str(), true);
+}
+
+void publishStationSelectDiscovery() {
+  String fields =
+    "\"name\":\"Station\","
+    "\"stat_t\":\"" MQTT_STATE_TOPIC "\","
+    "\"val_tpl\":\"{{ value_json.station }}\","
+    "\"cmd_t\":\"" MQTT_CMD_STATION_TOPIC "\","
+    "\"ops\":" + buildStationsJsonArray() + ","
+    "\"ic\":\"mdi:radio-tower\"";
+  publishDiscoveryConfig("select", "station", fields);
 }
 
 void publishHomeAssistantDiscovery() {
@@ -200,14 +369,7 @@ void publishHomeAssistantDiscovery() {
     "\"min\":0,\"max\":100,\"step\":1,\"unit_of_meas\":\"%\",\"ic\":\"mdi:volume-high\""
   );
 
-  publishDiscoveryConfig(
-    "select", "station",
-    "\"name\":\"Station\","
-    "\"stat_t\":\"" MQTT_STATE_TOPIC "\","
-    "\"val_tpl\":\"{{ value_json.station }}\","
-    "\"cmd_t\":\"" MQTT_CMD_STATION_TOPIC "\","
-    "\"ops\":[\"radio1\",\"radio2\",\"radio3\",\"radio4\"],\"ic\":\"mdi:radio-tower\""
-  );
+  publishStationSelectDiscovery();
 
   publishDiscoveryConfig(
     "button", "next",
@@ -229,9 +391,41 @@ void publishHomeAssistantDiscovery() {
     "\"stat_t\":\"" MQTT_STATE_TOPIC "\","
     "\"val_tpl\":\"{{ value_json.stream }}\","
     "\"cmd_t\":\"" MQTT_CMD_STREAM_TOPIC "\","
-    "\"ic\":\"mdi:web\""
+    "\"max\":255,\"ic\":\"mdi:web\""
   );
 
+  // Configuration entities (persisted in ESP32 NVS)
+  publishDiscoveryConfig(
+    "number", "initial_volume",
+    "\"name\":\"Initial Volume\","
+    "\"stat_t\":\"" MQTT_CFG_INIT_VOL_TOPIC "\","
+    "\"cmd_t\":\"" MQTT_CMD_INIT_VOL_TOPIC "\","
+    "\"min\":0,\"max\":100,\"step\":1,\"mode\":\"slider\","
+    "\"unit_of_meas\":\"%\",\"ic\":\"mdi:volume-medium\",\"ent_cat\":\"config\""
+  );
+
+  for (int i = 1; i <= NUMBER_OF_CHANNELS; i++) {
+    String nameId = "station_" + String(i) + "_name";
+    String urlId = "station_" + String(i) + "_url";
+
+    String nameFields =
+      "\"name\":\"Station " + String(i) + " Name\","
+      "\"stat_t\":\"" + stationConfigTopic(i, "name") + "\","
+      "\"cmd_t\":\"" + stationCmdTopic(i, "name") + "\","
+      "\"max\":" + String(MAX_STATION_NAME_LEN) + ","
+      "\"ic\":\"mdi:tag-text\",\"ent_cat\":\"config\"";
+    publishDiscoveryConfig("text", nameId.c_str(), nameFields);
+
+    String urlFields =
+      "\"name\":\"Station " + String(i) + " URL\","
+      "\"stat_t\":\"" + stationConfigTopic(i, "url") + "\","
+      "\"cmd_t\":\"" + stationCmdTopic(i, "url") + "\","
+      "\"max\":" + String(MAX_STATION_URL_LEN) + ","
+      "\"ic\":\"mdi:link-variant\",\"ent_cat\":\"config\"";
+    publishDiscoveryConfig("text", urlId.c_str(), urlFields);
+  }
+
+  // Diagnostic entities
   publishDiscoveryConfig(
     "sensor", "rssi",
     "\"name\":\"WiFi Signal\","
@@ -277,19 +471,50 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
       pendingVolume = constrain(msg.toInt(), 0, VOLUME_CONTROL_STEPS);
     }
   } else if (strcmp(topic, MQTT_CMD_STATION_TOPIC) == 0) {
-    int ch = parseRadioChannel(msg);
-    const char* url = getChannelUrl(ch);
-    if (url != nullptr) {
-      currentChannelNumber = ch;
-      pendingStream = url;
+    int ch = parseStationSelection(msg);
+    if (ch > 0 && getChannelUrl(ch).length() > 0) {
+      pendingChannel = ch;
+      pendingStream = getChannelUrl(ch);
       streamChangeRequested = true;
       pendingCommand = CMD_NONE;
     }
   } else if (strcmp(topic, MQTT_CMD_STREAM_TOPIC) == 0) {
     if (msg.length() > 0) {
+      pendingChannel = findStationSlotByUrl(msg);
       pendingStream = msg;
       streamChangeRequested = true;
       pendingCommand = CMD_NONE;
+    }
+  } else if (strcmp(topic, MQTT_CMD_INIT_VOL_TOPIC) == 0) {
+    if (msg.length() > 0) {
+      pendingInitVolume = constrain(msg.toInt(), 0, VOLUME_CONTROL_STEPS);
+    }
+  } else {
+    // Check station config topics: esp32_radio/cmd/config/station/<1..4>/(name|url)
+    for (int ch = 1; ch <= NUMBER_OF_CHANNELS; ch++) {
+      if (strcmp(topic, stationCmdTopic(ch, "name").c_str()) == 0) {
+        String sanitized = msg;
+        if (sanitized.length() > MAX_STATION_NAME_LEN) {
+          sanitized = sanitized.substring(0, MAX_STATION_NAME_LEN);
+          sanitized.trim();
+        }
+        if (sanitized.length() == 0) {
+          sanitized = defaultStationName(ch);
+        }
+        pendingStationName[ch - 1] = sanitized;
+        hasPendingStationName[ch - 1] = true;
+        return;
+      }
+      if (strcmp(topic, stationCmdTopic(ch, "url").c_str()) == 0) {
+        String sanitized = msg;
+        if (sanitized.length() > MAX_STATION_URL_LEN) {
+          sanitized = sanitized.substring(0, MAX_STATION_URL_LEN);
+          sanitized.trim();
+        }
+        pendingStationUrl[ch - 1] = sanitized;
+        hasPendingStationUrl[ch - 1] = true;
+        return;
+      }
     }
   }
 }
@@ -328,7 +553,9 @@ bool connectMqtt() {
     mqttClient.subscribe(MQTT_CMD_VOLUME_TOPIC);
     mqttClient.subscribe(MQTT_CMD_STATION_TOPIC);
     mqttClient.subscribe(MQTT_CMD_STREAM_TOPIC);
+    mqttClient.subscribe(MQTT_CMD_CONFIG_WILDCARD);
     publishHomeAssistantDiscovery();
+    publishAllConfigValues();
     publishState();
   } else {
     Serial.print("MQTT connect failed, rc=");
@@ -347,12 +574,12 @@ void setupAudio() {
   // configure the I2S output pins
   audio.setPinout(I2S_BCLK, I2S_LRC, I2S_DOUT);
 
-  // set the initial volume level
-  volume = constrain(volume, 0, VOLUME_CONTROL_STEPS);
+  // set the initial volume level (loaded from NVS)
+  currentVolume = constrain(initialVolume, 0, VOLUME_CONTROL_STEPS);
   audio.setVolumeSteps(VOLUME_CONTROL_STEPS);
-  audio.setVolume(volume);
+  audio.setVolume(currentVolume);
   Serial.print("Initial volume set at ");
-  Serial.print(volume);
+  Serial.print(currentVolume);
   Serial.println("%");
 }
 
@@ -369,14 +596,20 @@ void playStreamUrl(const String& url) {
 }
 
 void connectChannel(int channel) {
-  const char* url = getChannelUrl(channel);
-  if (url == nullptr) {
+  const String& url = getChannelUrl(channel);
+  if (url.length() == 0) {
+    Serial.print("Channel #");
+    Serial.print(channel);
+    Serial.println(" has no URL configured");
     return;
   }
   currentChannelNumber = channel;
   Serial.print("Playing Channel #");
-  Serial.println(currentChannelNumber);
-  playStreamUrl(String(url));
+  Serial.print(currentChannelNumber);
+  Serial.print(" (");
+  Serial.print(stations[channel - 1].name);
+  Serial.println(")");
+  playStreamUrl(url);
 }
 
 void stopPlayback() {
@@ -387,8 +620,77 @@ void stopPlayback() {
   stateDirty = true;
 }
 
+void applyPendingConfigUpdates() {
+  bool stationNamesChanged = false;
+
+  if (pendingInitVolume >= 0) {
+    initialVolume = pendingInitVolume;
+    pendingInitVolume = -1;
+    saveInitialVolumeToNVS(initialVolume);
+    Serial.print("Saved initial volume to NVS: ");
+    Serial.print(initialVolume);
+    Serial.println("%");
+    if (mqttClient.connected()) {
+      mqttClient.publish(MQTT_CFG_INIT_VOL_TOPIC, String(initialVolume).c_str(), true);
+    }
+    stateDirty = true;
+  }
+
+  for (int i = 0; i < NUMBER_OF_CHANNELS; i++) {
+    int ch = i + 1;
+    if (hasPendingStationName[i]) {
+      hasPendingStationName[i] = false;
+      if (stations[i].name != pendingStationName[i]) {
+        stations[i].name = pendingStationName[i];
+        saveStationNameToNVS(ch, stations[i].name);
+        Serial.print("Saved Station ");
+        Serial.print(ch);
+        Serial.print(" name: ");
+        Serial.println(stations[i].name);
+        stationNamesChanged = true;
+        stateDirty = true;
+      }
+      if (mqttClient.connected()) {
+        mqttClient.publish(stationConfigTopic(ch, "name").c_str(), stations[i].name.c_str(), true);
+      }
+    }
+
+    if (hasPendingStationUrl[i]) {
+      hasPendingStationUrl[i] = false;
+      String oldUrl = stations[i].url;
+      if (stations[i].url != pendingStationUrl[i]) {
+        stations[i].url = pendingStationUrl[i];
+        saveStationUrlToNVS(ch, stations[i].url);
+        Serial.print("Saved Station ");
+        Serial.print(ch);
+        Serial.print(" URL: ");
+        Serial.println(stations[i].url.length() > 0 ? stations[i].url : "(cleared)");
+        stateDirty = true;
+
+        // If this slot is currently active & playing, switch to its updated URL immediately
+        if (isPlaying && currentChannelNumber == ch && currentStream == oldUrl) {
+          if (stations[i].url.length() > 0) {
+            playStreamUrl(stations[i].url);
+          } else {
+            currentStream = "";
+            stopPlayback();
+          }
+        }
+      }
+      if (mqttClient.connected()) {
+        mqttClient.publish(stationConfigTopic(ch, "url").c_str(), stations[i].url.c_str(), true);
+      }
+    }
+  }
+
+  if (stationNamesChanged && mqttClient.connected()) {
+    publishStationSelectDiscovery();
+  }
+}
+
 void setup() {
   Serial.begin(115200);
+  loadSettingsFromNVS();
 
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(HOSTNAME);
@@ -425,7 +727,13 @@ void setup() {
   mqttClient.setSocketTimeout(MQTT_SOCKET_TIMEOUT_S);
   mqttClient.setCallback(mqttCallback);
 
-  connectChannel(START_CHAN);
+  int initialChannel = findFirstConfiguredChannel();
+  if (initialChannel > 0) {
+    connectChannel(initialChannel);
+  } else {
+    Serial.println("No radio stations configured yet — configure Station 1-4 URLs in Home Assistant.");
+  }
+
   connectMqtt();
   lastMqttReconnectMs = millis();
 }
@@ -445,8 +753,11 @@ void loop() {
     }
   }
 
+  // Persist and publish any config updates received over MQTT
+  applyPendingConfigUpdates();
+
   // Handle physical buttons
-  bool changingChannels = false;
+  int channelDirection = 0;
   bool volumeUpdated = false;
 
   upChanBtn.loop();
@@ -456,62 +767,59 @@ void loop() {
 
   if (upChanBtn.isReleased()) {
     Serial.println("Up channel button pressed");
-    changingChannels = true;
-    currentChannelNumber++;
-    if (currentChannelNumber > NUMBER_OF_CHANNELS) {
-      currentChannelNumber = 1;
-    }
+    channelDirection = 1;
   }
 
   if (downChanBtn.isReleased()) {
     Serial.println("Down channel button pressed");
-    changingChannels = true;
-    currentChannelNumber--;
-    if (currentChannelNumber < 1) {
-      currentChannelNumber = NUMBER_OF_CHANNELS;
-    }
+    channelDirection = -1;
   }
 
   if (upVolBtn.isReleased()) {
     Serial.println("Up volume button pressed");
-    int newVolume = constrain(volume + VOLUME_BUTTON_STEP, 0, VOLUME_CONTROL_STEPS);
-    if (newVolume != volume) {
-      volume = newVolume;
+    int newVolume = constrain(currentVolume + VOLUME_BUTTON_STEP, 0, VOLUME_CONTROL_STEPS);
+    if (newVolume != currentVolume) {
+      currentVolume = newVolume;
       volumeUpdated = true;
     }
   }
 
   if (downVolBtn.isReleased()) {
     Serial.println("Down volume button pressed");
-    int newVolume = constrain(volume - VOLUME_BUTTON_STEP, 0, VOLUME_CONTROL_STEPS);
-    if (newVolume != volume) {
-      volume = newVolume;
+    int newVolume = constrain(currentVolume - VOLUME_BUTTON_STEP, 0, VOLUME_CONTROL_STEPS);
+    if (newVolume != currentVolume) {
+      currentVolume = newVolume;
       volumeUpdated = true;
     }
   }
 
   // Apply pending MQTT volume command
   if (pendingVolume >= 0) {
-    if (pendingVolume != volume) {
-      volume = pendingVolume;
+    if (pendingVolume != currentVolume) {
+      currentVolume = pendingVolume;
       volumeUpdated = true;
     }
     pendingVolume = -1;
   }
 
   if (volumeUpdated) {
-    audio.setVolume(volume);
+    audio.setVolume(currentVolume);
     Serial.print("Volume set to ");
-    Serial.print(volume);
+    Serial.print(currentVolume);
     Serial.println("%");
     stateDirty = true;
   }
 
   // Apply playback / station commands (physical buttons take precedence)
-  if (changingChannels) {
+  if (channelDirection != 0) {
     streamChangeRequested = false;
     pendingCommand = CMD_NONE;
-    connectChannel(currentChannelNumber);
+    int nextCh = findNextConfiguredChannel(currentChannelNumber, channelDirection);
+    if (nextCh > 0) {
+      connectChannel(nextCh);
+    } else {
+      Serial.println("No configured stations available");
+    }
   } else if (pendingCommand != CMD_NONE) {
     PlaybackCommand cmd = pendingCommand;
     pendingCommand = CMD_NONE;
@@ -525,7 +833,8 @@ void loop() {
           if (currentStream.length() > 0) {
             playStreamUrl(currentStream);
           } else {
-            connectChannel(currentChannelNumber);
+            int ch = findFirstConfiguredChannel();
+            if (ch > 0) connectChannel(ch);
           }
         }
         break;
@@ -535,25 +844,31 @@ void loop() {
         } else if (currentStream.length() > 0) {
           playStreamUrl(currentStream);
         } else {
-          connectChannel(currentChannelNumber);
+          int ch = findFirstConfiguredChannel();
+          if (ch > 0) connectChannel(ch);
         }
         break;
-      case CMD_NEXT:
-        currentChannelNumber++;
-        if (currentChannelNumber > NUMBER_OF_CHANNELS) currentChannelNumber = 1;
-        connectChannel(currentChannelNumber);
+      case CMD_NEXT: {
+        int nextCh = findNextConfiguredChannel(currentChannelNumber, 1);
+        if (nextCh > 0) connectChannel(nextCh);
         break;
-      case CMD_PREV:
-        currentChannelNumber--;
-        if (currentChannelNumber < 1) currentChannelNumber = NUMBER_OF_CHANNELS;
-        connectChannel(currentChannelNumber);
+      }
+      case CMD_PREV: {
+        int prevCh = findNextConfiguredChannel(currentChannelNumber, -1);
+        if (prevCh > 0) connectChannel(prevCh);
         break;
+      }
       default:
         break;
     }
   } else if (streamChangeRequested) {
     String nextUrl = pendingStream;
+    int ch = pendingChannel;
     streamChangeRequested = false;
+    pendingChannel = 0;
+    if (ch > 0) {
+      currentChannelNumber = ch;
+    }
     playStreamUrl(nextUrl);
   }
 
@@ -581,8 +896,7 @@ void loop() {
 
         String targetUrl = currentStream;
         if (targetUrl.length() == 0) {
-          const char* url = getChannelUrl(currentChannelNumber);
-          if (url != nullptr) targetUrl = url;
+          targetUrl = getChannelUrl(currentChannelNumber);
         }
 
         if (targetUrl.length() > 0) {
@@ -592,6 +906,9 @@ void loop() {
           Serial.println(targetUrl);
           audio.stopSong();
           audio.connecttohost(targetUrl.c_str());
+        } else {
+          isPlaying = false;
+          stateDirty = true;
         }
 
         reconnectDelayMs = min(reconnectDelayMs * 2, (unsigned long)STREAM_RECONNECT_MAX_MS);

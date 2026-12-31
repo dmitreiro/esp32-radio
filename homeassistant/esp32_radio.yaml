@@ -1,13 +1,11 @@
-# Home Assistant package for ESP32 Radio (MQTT)
+# Home Assistant package for ESP32 Radio (MQTT + Dynamic Settings)
 #
 # Prerequisites:
 # 1. MQTT integration connected to your Mosquitto broker in Home Assistant.
-# 2. The ESP32 automatically publishes MQTT Discovery entities (Playback switch,
-#    Volume slider, Station selector, Next/Prev buttons, Custom Stream URL,
-#    WiFi Signal, and Free Heap) with zero YAML required.
-# 3. This package adds a unified `media_player.esp32_radio` entity on top of
-#    those MQTT topics so you can use a standard Media Control dashboard card
-#    and `media_player.*` automations.
+# 2. The ESP32 automatically publishes MQTT Discovery entities (including
+#    Initial Volume and Station 1-4 Name & URL fields persisted in NVS flash).
+# 3. This package exposes a unified `media_player.esp32_radio` entity whose
+#    Source list dynamically reflects the station names configured in HA.
 #
 # Setup:
 # Save as `<ha-config>/packages/esp32_radio.yaml` and ensure `configuration.yaml`
@@ -15,6 +13,9 @@
 #
 #   homeassistant:
 #     packages: !include_dir_named packages
+#
+# See `homeassistant/dashboard_card.yaml` for a ready-to-paste Dashboard card
+# with Media Control + Initial Volume + Station Name/URL settings.
 
 mqtt:
   sensor:
@@ -27,15 +28,6 @@ mqtt:
       payload_available: "online"
       payload_not_available: "offline"
 
-input_select:
-  esp32_radio_sources:
-    name: ESP32 Radio Stations
-    options:
-      - radio1
-      - radio2
-      - radio3
-      - radio4
-
 media_player:
   - platform: universal
     name: ESP32 Radio
@@ -44,7 +36,7 @@ media_player:
       state: sensor.esp32_radio_status
       volume_level: sensor.esp32_radio_status|volume_level
       source: sensor.esp32_radio_status|station
-      source_list: input_select.esp32_radio_sources|options
+      source_list: sensor.esp32_radio_status|stations
     commands:
       turn_on:
         action: mqtt.publish
@@ -96,31 +88,3 @@ media_player:
         data:
           topic: esp32_radio/cmd/station
           payload: "{{ source }}"
-
-# Example automations (replace Tuya smart-plug scheduling):
-#
-# automation:
-#   - alias: "ESP32 Radio - Morning On"
-#     trigger:
-#       - platform: time
-#         at: "07:30:00"
-#     action:
-#       - action: media_player.volume_set
-#         target:
-#           entity_id: media_player.esp32_radio
-#         data:
-#           volume_level: 0.20
-#       - action: media_player.select_source
-#         target:
-#           entity_id: media_player.esp32_radio
-#         data:
-#           source: radio1
-#
-#   - alias: "ESP32 Radio - Night Off"
-#     trigger:
-#       - platform: time
-#         at: "22:00:00"
-#     action:
-#       - action: media_player.turn_off
-#         target:
-#           entity_id: media_player.esp32_radio
