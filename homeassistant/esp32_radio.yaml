@@ -3,7 +3,7 @@
 # Prerequisites:
 # 1. MQTT integration connected to your Mosquitto broker in Home Assistant.
 # 2. The ESP32 automatically publishes MQTT Discovery entities (including
-#    Initial Volume and Station 1-4 Name & URL fields persisted in NVS flash).
+#    Initial Volume and Station 1-8 Name & URL fields persisted in NVS flash).
 # 3. This package exposes a unified `media_player.esp32_radio` entity whose
 #    Source list dynamically reflects the station names configured in HA.
 #

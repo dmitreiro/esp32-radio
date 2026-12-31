@@ -1,21 +1,39 @@
-# Ready-to-paste Home Assistant Dashboard Card (Lovelace Manual Card)
+# Ready-to-paste Home Assistant Dashboard Cards (Lovelace Manual Cards)
 #
 # In Home Assistant:
 # Edit Dashboard -> + Add Card -> Manual -> paste the YAML below -> Save.
 #
-# Any edits to Initial Volume or Station 1-4 Name / URL are immediately saved
+# Any edits to Initial Volume or Station 1-8 Name / URL are immediately saved
 # in the ESP32's NVS flash memory and survive power cycles.
 
 type: vertical-stack
 cards:
   - type: media-control
     entity: media_player.esp32_radio
+
   - type: entities
-    title: ESP32 Radio Settings
+    title: Controls
+    show_header_toggle: false
+    entities:
+      - entity: switch.esp32_radio_playback
+        name: Playback
+      - entity: number.esp32_radio_volume
+        name: Volume
+      - entity: select.esp32_radio_station
+        name: Station
+      - entity: button.esp32_radio_next_station
+        name: Next Station
+      - entity: button.esp32_radio_previous_station
+        name: Previous Station
+      - entity: text.esp32_radio_custom_stream_url
+        name: Custom Stream URL
+
+  - type: entities
+    title: Configuration
     show_header_toggle: false
     entities:
       - entity: number.esp32_radio_initial_volume
-        name: Initial Volume (at boot)
+        name: Initial Volume
       - type: section
         label: Station 1
       - entity: text.esp32_radio_station_1_name
@@ -41,6 +59,35 @@ cards:
       - entity: text.esp32_radio_station_4_url
         name: URL
       - type: section
-        label: One-Off Stream
-      - entity: text.esp32_radio_custom_stream_url
-        name: Custom URL
+        label: Station 5
+      - entity: text.esp32_radio_station_5_name
+        name: Name
+      - entity: text.esp32_radio_station_5_url
+        name: URL
+      - type: section
+        label: Station 6
+      - entity: text.esp32_radio_station_6_name
+        name: Name
+      - entity: text.esp32_radio_station_6_url
+        name: URL
+      - type: section
+        label: Station 7
+      - entity: text.esp32_radio_station_7_name
+        name: Name
+      - entity: text.esp32_radio_station_7_url
+        name: URL
+      - type: section
+        label: Station 8
+      - entity: text.esp32_radio_station_8_name
+        name: Name
+      - entity: text.esp32_radio_station_8_url
+        name: URL
+
+  - type: entities
+    title: Diagnostic
+    show_header_toggle: false
+    entities:
+      - entity: sensor.esp32_radio_wifi_signal
+        name: WiFi Signal
+      - entity: sensor.esp32_radio_free_heap
+        name: Free Heap

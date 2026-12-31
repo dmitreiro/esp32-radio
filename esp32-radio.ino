@@ -18,7 +18,7 @@
 #define MQTT_CMD_CONFIG_WILDCARD     MQTT_BASE_TOPIC "/cmd/config/#"
 #define MQTT_CMD_INIT_VOL_TOPIC      MQTT_BASE_TOPIC "/cmd/config/initial_volume"
 #define MQTT_CFG_INIT_VOL_TOPIC      MQTT_BASE_TOPIC "/config/initial_volume"
-#define MQTT_BUFFER_SIZE             1024
+#define MQTT_BUFFER_SIZE             1536
 #define MQTT_SOCKET_TIMEOUT_S        2
 #define MQTT_RECONNECT_MS            5000
 #define STATUS_HEARTBEAT_MS          60000
@@ -56,7 +56,7 @@
 #define DEBOUNCE_TIME                50  // button debounce time
 
 // stream channels
-#define NUMBER_OF_CHANNELS           4
+#define NUMBER_OF_CHANNELS           8
 #define START_CHAN                   1
 #define MAX_STATION_NAME_LEN         40
 #define MAX_STATION_URL_LEN          255
@@ -107,8 +107,8 @@ bool stateDirty = false;
 
 // Pending config updates queued by mqttCallback() for NVS save + publish in loop()
 int pendingInitVolume = -1;
-bool hasPendingStationName[NUMBER_OF_CHANNELS] = {false, false, false, false};
-bool hasPendingStationUrl[NUMBER_OF_CHANNELS] = {false, false, false, false};
+bool hasPendingStationName[NUMBER_OF_CHANNELS] = {};
+bool hasPendingStationUrl[NUMBER_OF_CHANNELS] = {};
 String pendingStationName[NUMBER_OF_CHANNELS];
 String pendingStationUrl[NUMBER_OF_CHANNELS];
 
@@ -731,7 +731,9 @@ void setup() {
   if (initialChannel > 0) {
     connectChannel(initialChannel);
   } else {
-    Serial.println("No radio stations configured yet — configure Station 1-4 URLs in Home Assistant.");
+    Serial.print("No radio stations configured yet — configure Station 1-");
+    Serial.print(NUMBER_OF_CHANNELS);
+    Serial.println(" URLs in Home Assistant.");
   }
 
   connectMqtt();
