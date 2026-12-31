@@ -25,6 +25,8 @@ cards:
         name: Next Station
       - entity: button.esp32_radio_previous_station
         name: Previous Station
+      - entity: button.esp32_radio_bluetooth_mode
+        name: Bluetooth Mode
       - entity: text.esp32_radio_custom_stream_url
         name: Custom Stream URL
 

@@ -8,14 +8,15 @@ Originally based on pgiacalo's [ESP32 I2S WiFi Radio](https://github.com/pgiacal
 
 ## :open_book: Features
 
+- **Dual-Mode Operation (Wi-Fi Radio / Bluetooth Speaker):** Press the physical **Mode** button (GPIO 5) — or click **Bluetooth Mode** in Home Assistant — to switch between Wi-Fi Internet Radio and a standalone Bluetooth A2DP speaker (`ESP32 Radio`) via a ~2s reboot (runs exclusively so Wi-Fi and Bluetooth never compete for RAM or the 2.4 GHz radio).
 - **Internet Radio Streaming:** Supports HTTP/HTTPS MP3, AAC, and `.pls` streams via `ESP32-audioI2S`.
 - **Home Assistant MQTT Auto-Discovery:** Automatically registers an **ESP32 Radio** device with:
-  - **Controls:** Playback switch, Volume slider (`0–100%`), dynamic Station selector, Next/Previous Station buttons, and one-off Custom Stream URL input.
+  - **Controls:** Playback switch, Volume slider (`0–100%`), dynamic Station selector, Next/Previous Station buttons, **Bluetooth Mode** button, and one-off Custom Stream URL input.
   - **Configuration (saved in ESP32 NVS flash):** Initial boot volume and **8 customizable radio station slots** (`Name` + `URL`) editable straight from Home Assistant — survives power cycles with zero hardcoded stations in firmware.
   - **Diagnostics:** Wi-Fi RSSI (dBm), Free Heap (bytes), and MQTT LWT online/offline availability.
 - **Unified Home Assistant Media Player:** Includes a ready-to-use package ([homeassistant/esp32_radio.yaml](homeassistant/esp32_radio.yaml)) exposing `media_player.esp32_radio` for HA's Media Control card, voice assistants, and schedule automations.
-- **Physical Controls:** 4 debounced push buttons (`Channel Up/Down`, `Volume Up/Down`), automatically skipping unconfigured station slots.
-- **Dropout & Reconnect Hardening:** Tuned for non-PSRAM `ESP-WROOM-32` boards with a 48 KB RAM input buffer, Wi-Fi modem sleep disabled (`WiFi.setSleep(false)`), generous HTTP/SSL timeouts (`1.5s / 5s`), and an automatic exponential-backoff reconnect watchdog on EOF, Wi-Fi drops, or persistent slow streams.
+- **Physical Controls:** 4 debounced push buttons: `Mode` (Radio ↔ Bluetooth), `Channel / Play-Pause`, `Volume Up`, `Volume Down`.
+- **Dropout & Reconnect Hardening:** Tuned for non-PSRAM `ESP-WROOM-32` boards with a 36 KB RAM input buffer (plus BT controller RAM release in Radio Mode), Wi-Fi modem sleep disabled (`WiFi.setSleep(false)`), generous HTTP/SSL timeouts (`1.5s / 5s`), and an automatic exponential-backoff reconnect watchdog on EOF, Wi-Fi drops, or persistent slow streams.
 
 ---
 
@@ -34,10 +35,10 @@ Originally based on pgiacalo's [ESP32 I2S WiFi Radio](https://github.com/pgiacal
 | I2S Data Out (`I2S_DOUT`) | `25` | DAC `DIN` |
 | I2S Bit Clock (`I2S_BCLK`) | `26` | DAC `BCK` |
 | I2S Word Select (`I2S_LRC`) | `27` | DAC `LCK` / `WS` |
-| Channel Up (`CHAN_UP_PIN`) | `5` | Button → `GND` |
-| Channel Down (`CHAN_DOWN_PIN`) | `17` | Button → `GND` |
-| Volume Up (`VOL_UP_PIN`) | `16` | Button → `GND` |
-| Volume Down (`VOL_DOWN_PIN`) | `4` | Button → `GND` |
+| Mode Toggle (`MODE_BTN_PIN`) | `5` | Button → `GND` (switches Radio ↔ Bluetooth mode) |
+| Station / Play-Pause (`CHAN_BTN_PIN`) | `17` | Button → `GND` (Radio: next station · Bluetooth: play/pause) |
+| Volume Up (`VOL_UP_PIN`) | `16` | Button → `GND` (both modes) |
+| Volume Down (`VOL_DOWN_PIN`) | `4` | Button → `GND` (both modes) |
 
 ---
 
@@ -71,9 +72,10 @@ cd esp32-radio
 
 Using `arduino-cli` (or the Arduino IDE Library / Board Manager):
 
-- **Board core:** `esp32:esp32` (`arduino-cli core install esp32:esp32`)
+- **Board core:** `esp32:esp32` v2.0.x (`2.0.17` tested — required for standalone legacy I2S in `ESP32-A2DP`)
 - **Libraries:**
-  - [ESP32-audioI2S](https://github.com/schreibfaul1/ESP32-audioI2S) (`Audio.h`) — install manually into your Arduino `libraries/` folder
+  - [ESP32-audioI2S](https://github.com/schreibfaul1/ESP32-audioI2S) (`Audio.h`) — install into your Arduino `libraries/` folder
+  - [ESP32-A2DP](https://github.com/pschatzmann/ESP32-A2DP) (`BluetoothA2DPSink.h`) — `ARDUINO_LIBRARY_ENABLE_UNSAFE_INSTALL=true arduino-cli lib install --git-url https://github.com/pschatzmann/ESP32-A2DP.git`
   - `PubSubClient` — `arduino-cli lib install PubSubClient`
   - `ezButton` — `arduino-cli lib install ezButton`
   - Built-in ESP32 core libraries: `WiFi`, `Preferences`
@@ -101,6 +103,8 @@ const char* mqtt_password = "YOUR_MQTT_PASSWORD";
 
 ### 4. Compile and upload
 
+> **Important:** Because both Wi-Fi audio and Classic Bluetooth A2DP are compiled into the binary (~1.95 MB), use the **`huge_app` (3 MB)** partition scheme. NVS stays at `0x9000`, so your saved stations and volume are preserved across flashes.
+
 Check the connected serial port:
 ```bash
 arduino-cli board list
@@ -108,12 +112,12 @@ arduino-cli board list
 
 Compile only:
 ```bash
-arduino-cli compile --fqbn esp32:esp32:esp32 .
+arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=huge_app .
 ```
 
 Compile and flash to the ESP32 (replace `/dev/ttyUSB0` if your port differs):
 ```bash
-arduino-cli compile --upload -p /dev/ttyUSB0 --fqbn esp32:esp32:esp32 .
+arduino-cli compile --upload -p /dev/ttyUSB0 --fqbn esp32:esp32:esp32:PartitionScheme=huge_app .
 ```
 
 Monitor serial logs (`115200` baud):
@@ -154,6 +158,7 @@ Home Assistant MQTT Auto-Discovery does not natively create `media_player` entit
 | `esp32_radio/cmd/volume` | HA → ESP32 | Integer `0`–`100` |
 | `esp32_radio/cmd/station` | HA → ESP32 | Configured station name (or `1`–`8` / `radio1`–`radio8`) |
 | `esp32_radio/cmd/stream` | HA → ESP32 | Custom stream URL (`http://...` / `https://...`) |
+| `esp32_radio/cmd/mode` | HA → ESP32 | `bluetooth` / `bt` / `toggle` (reboots into Bluetooth speaker mode) |
 | `esp32_radio/cmd/config/initial_volume` | HA → ESP32 | Integer `0`–`100` (saved to NVS) |
 | `esp32_radio/cmd/config/station/<1-8>/name` | HA → ESP32 | Station display name (saved to NVS, updates dropdown) |
 | `esp32_radio/cmd/config/station/<1-8>/url` | HA → ESP32 | Station stream URL (saved to NVS) |

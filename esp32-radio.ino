@@ -3,11 +3,14 @@
 #include <Preferences.h>
 #include <PubSubClient.h>
 #include <Audio.h>
+#include <BluetoothA2DPSink.h>
+#include <esp_bt.h>
 #include <ezButton.h>
 #include "src/config.h"
 
-// network hostname & MQTT topics
+// network hostname, Bluetooth name, & MQTT topics
 #define HOSTNAME                     "esp32-radio"
+#define BT_DEVICE_NAME               "ESP32 Radio"
 #define MQTT_BASE_TOPIC              "esp32_radio"
 #define MQTT_AVAIL_TOPIC             MQTT_BASE_TOPIC "/availability"
 #define MQTT_STATE_TOPIC             MQTT_BASE_TOPIC "/state"
@@ -15,6 +18,7 @@
 #define MQTT_CMD_VOLUME_TOPIC        MQTT_BASE_TOPIC "/cmd/volume"
 #define MQTT_CMD_STATION_TOPIC       MQTT_BASE_TOPIC "/cmd/station"
 #define MQTT_CMD_STREAM_TOPIC        MQTT_BASE_TOPIC "/cmd/stream"
+#define MQTT_CMD_MODE_TOPIC          MQTT_BASE_TOPIC "/cmd/mode"
 #define MQTT_CMD_CONFIG_WILDCARD     MQTT_BASE_TOPIC "/cmd/config/#"
 #define MQTT_CMD_INIT_VOL_TOPIC      MQTT_BASE_TOPIC "/cmd/config/initial_volume"
 #define MQTT_CFG_INIT_VOL_TOPIC      MQTT_BASE_TOPIC "/config/initial_volume"
@@ -35,9 +39,11 @@
 #define VOLUME_CONTROL_STEPS         100
 #define DEFAULT_INITIAL_VOLUME       20
 #define VOLUME_BUTTON_STEP           3
+#define BT_VOLUME_MAX                127
+#define BT_VOLUME_BUTTON_STEP        5
 
-// audio buffering & reconnect tuning (tuned for non-PSRAM ESP32-WROOM)
-#define AUDIO_RAM_BUFFER_SIZE        49152  // 48 KB (3x default 16 KB)
+// audio buffering & reconnect tuning (tuned for non-PSRAM ESP32-WROOM with dual-mode BT linked)
+#define AUDIO_RAM_BUFFER_SIZE        36864  // 36 KB (2.3x default 16 KB; leaves safe headroom for HTTPS TLS)
 #define HTTP_CONNECT_TIMEOUT_MS      1500   // default 250 ms is too aggressive
 #define SSL_CONNECT_TIMEOUT_MS       5000   // allow slower TLS handshakes
 #define STREAM_WATCHDOG_INTERVAL_MS  250
@@ -49,10 +55,10 @@
 #define WIFI_RECONNECT_INTERVAL_MS   10000
 
 // define pins for buttons
-#define CHAN_UP_PIN                  5   // increases channel number
-#define CHAN_DOWN_PIN                17  // decreases channel number
-#define VOL_UP_PIN                   16  // increases volume
-#define VOL_DOWN_PIN                 4   // decreases volume
+#define MODE_BTN_PIN                 5   // switches between Radio Mode and Bluetooth Mode
+#define CHAN_BTN_PIN                 17  // Radio: next station | Bluetooth: play/pause
+#define VOL_UP_PIN                   16  // increases volume (both modes)
+#define VOL_DOWN_PIN                 4   // decreases volume (both modes)
 #define DEBOUNCE_TIME                50  // button debounce time
 
 // stream channels
@@ -61,22 +67,28 @@
 #define MAX_STATION_NAME_LEN         40
 #define MAX_STATION_URL_LEN          255
 
+enum DeviceMode : uint8_t {
+  MODE_RADIO = 0,
+  MODE_BLUETOOTH = 1
+};
+
 struct RadioStation {
   String name;
   String url;
 };
 
 // create buttons
-ezButton upChanBtn(CHAN_UP_PIN);
-ezButton downChanBtn(CHAN_DOWN_PIN);
+ezButton modeBtn(MODE_BTN_PIN);
+ezButton chanBtn(CHAN_BTN_PIN);
 ezButton upVolBtn(VOL_UP_PIN);
 ezButton downVolBtn(VOL_DOWN_PIN);
 
-// storage, network, MQTT, and audio objects
+// storage & network objects (Audio and BluetoothA2DPSink allocated exclusively per mode)
 Preferences prefs;
 WiFiClient mqttNetClient;
 PubSubClient mqttClient(mqttNetClient);
-Audio audio;
+Audio* audio = nullptr;
+BluetoothA2DPSink* a2dpSink = nullptr;
 
 enum PlaybackCommand {
   CMD_NONE = 0,
@@ -88,6 +100,7 @@ enum PlaybackCommand {
 };
 
 // Persistent settings (loaded from NVS on boot, editable via Home Assistant MQTT)
+DeviceMode deviceMode = MODE_RADIO;
 int initialVolume = DEFAULT_INITIAL_VOLUME;
 RadioStation stations[NUMBER_OF_CHANNELS];
 
@@ -96,6 +109,7 @@ int currentVolume = DEFAULT_INITIAL_VOLUME;
 int currentChannelNumber = START_CHAN;
 String currentStream = "";
 bool isPlaying = false;
+bool switchModeRequested = false;
 
 // Pending playback commands queued by mqttCallback() for execution in loop()
 int pendingVolume = -1;
@@ -146,6 +160,8 @@ String stationCmdTopic(int channel, const char* field) {
 
 void loadSettingsFromNVS() {
   prefs.begin(NVS_NAMESPACE, true);
+  uint8_t savedMode = prefs.getUChar("boot_mode", MODE_RADIO);
+  deviceMode = (savedMode == MODE_BLUETOOTH) ? MODE_BLUETOOTH : MODE_RADIO;
   initialVolume = constrain(prefs.getInt("init_vol", DEFAULT_INITIAL_VOLUME), 0, VOLUME_CONTROL_STEPS);
   for (int i = 0; i < NUMBER_OF_CHANNELS; i++) {
     int ch = i + 1;
@@ -161,17 +177,17 @@ void loadSettingsFromNVS() {
   prefs.end();
 
   currentVolume = initialVolume;
+  Serial.print("Boot mode: ");
+  Serial.println(deviceMode == MODE_BLUETOOTH ? "BLUETOOTH" : "RADIO");
   Serial.print("Loaded initial volume from NVS: ");
   Serial.print(initialVolume);
   Serial.println("%");
-  for (int i = 0; i < NUMBER_OF_CHANNELS; i++) {
-    Serial.print("  Slot ");
-    Serial.print(i + 1);
-    Serial.print(": ");
-    Serial.print(stations[i].name);
-    Serial.print(" -> ");
-    Serial.println(stations[i].url.length() > 0 ? stations[i].url : "(not configured)");
-  }
+}
+
+void saveBootModeToNVS(DeviceMode mode) {
+  prefs.begin(NVS_NAMESPACE, false);
+  prefs.putUChar("boot_mode", static_cast<uint8_t>(mode));
+  prefs.end();
 }
 
 void saveInitialVolumeToNVS(int val) {
@@ -192,6 +208,35 @@ void saveStationUrlToNVS(int channel, const String& url) {
   prefs.end();
 }
 
+void switchDeviceMode(DeviceMode nextMode) {
+  Serial.print("Switching mode to: ");
+  Serial.println(nextMode == MODE_BLUETOOTH ? "BLUETOOTH" : "RADIO");
+
+  if (deviceMode == MODE_RADIO) {
+    if (audio != nullptr) {
+      audio->stopSong();
+    }
+    if (mqttClient.connected()) {
+      isPlaying = false;
+      mqttClient.publish(MQTT_AVAIL_TOPIC, "offline", true);
+      mqttClient.loop();
+      delay(150);
+      mqttClient.disconnect();
+    }
+  } else if (deviceMode == MODE_BLUETOOTH && a2dpSink != nullptr) {
+    a2dpSink->end(true);
+    delay(150);
+  }
+
+  saveBootModeToNVS(nextMode);
+  Serial.println("Restarting into new mode...");
+  Serial.flush();
+  delay(100);
+  ESP.restart();
+}
+
+// -------------------- Radio Mode helpers --------------------
+
 const String& getChannelUrl(int channel) {
   static const String empty = "";
   if (channel < 1 || channel > NUMBER_OF_CHANNELS) {
@@ -201,13 +246,11 @@ const String& getChannelUrl(int channel) {
 }
 
 int parseStationSelection(const String& value) {
-  // Match configured station name (case-insensitive)
   for (int i = 0; i < NUMBER_OF_CHANNELS; i++) {
     if (stations[i].name.equalsIgnoreCase(value)) {
       return i + 1;
     }
   }
-  // Also accept slot aliases ("1".."4" or "radio1".."radio4")
   for (int i = 1; i <= NUMBER_OF_CHANNELS; i++) {
     if (value == String(i) || value.equalsIgnoreCase("radio" + String(i))) {
       return i;
@@ -297,6 +340,7 @@ void publishState() {
   String stationName = (matchedSlot > 0) ? stations[matchedSlot - 1].name : "";
 
   String json = "{";
+  json += "\"mode\":\"radio\",";
   json += "\"playing\":" + String(isPlaying ? "true" : "false") + ",";
   json += "\"state\":\"" + String(isPlaying ? "playing" : "idle") + "\",";
   json += "\"volume\":" + String(currentVolume) + ",";
@@ -386,6 +430,13 @@ void publishHomeAssistantDiscovery() {
   );
 
   publishDiscoveryConfig(
+    "button", "bluetooth_mode",
+    "\"name\":\"Bluetooth Mode\","
+    "\"cmd_t\":\"" MQTT_CMD_MODE_TOPIC "\","
+    "\"pl_prs\":\"bluetooth\",\"ic\":\"mdi:bluetooth-audio\""
+  );
+
+  publishDiscoveryConfig(
     "text", "custom_stream",
     "\"name\":\"Custom Stream URL\","
     "\"stat_t\":\"" MQTT_STATE_TOPIC "\","
@@ -451,7 +502,13 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
   }
   msg.trim();
 
-  if (strcmp(topic, MQTT_CMD_PLAYBACK_TOPIC) == 0) {
+  if (strcmp(topic, MQTT_CMD_MODE_TOPIC) == 0) {
+    String lower = msg;
+    lower.toLowerCase();
+    if (lower == "bluetooth" || lower == "bt" || lower == "toggle") {
+      switchModeRequested = true;
+    }
+  } else if (strcmp(topic, MQTT_CMD_PLAYBACK_TOPIC) == 0) {
     String lower = msg;
     lower.toLowerCase();
     if (lower == "play" || lower == "on") {
@@ -490,7 +547,6 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
       pendingInitVolume = constrain(msg.toInt(), 0, VOLUME_CONTROL_STEPS);
     }
   } else {
-    // Check station config topics: esp32_radio/cmd/config/station/<1..4>/(name|url)
     for (int ch = 1; ch <= NUMBER_OF_CHANNELS; ch++) {
       if (strcmp(topic, stationCmdTopic(ch, "name").c_str()) == 0) {
         String sanitized = msg;
@@ -553,6 +609,7 @@ bool connectMqtt() {
     mqttClient.subscribe(MQTT_CMD_VOLUME_TOPIC);
     mqttClient.subscribe(MQTT_CMD_STATION_TOPIC);
     mqttClient.subscribe(MQTT_CMD_STREAM_TOPIC);
+    mqttClient.subscribe(MQTT_CMD_MODE_TOPIC);
     mqttClient.subscribe(MQTT_CMD_CONFIG_WILDCARD);
     publishHomeAssistantDiscovery();
     publishAllConfigValues();
@@ -567,31 +624,28 @@ bool connectMqtt() {
 void setupAudio() {
   Serial.println("Setting I2S output pins, audio buffer, and initial volume level...");
 
-  // increase input buffer and connection timeouts before first connecttohost()
-  audio.setBufsize(AUDIO_RAM_BUFFER_SIZE, -1);
-  audio.setConnectionTimeout(HTTP_CONNECT_TIMEOUT_MS, SSL_CONNECT_TIMEOUT_MS);
+  audio = new Audio();
+  audio->setBufsize(AUDIO_RAM_BUFFER_SIZE, -1);
+  audio->setConnectionTimeout(HTTP_CONNECT_TIMEOUT_MS, SSL_CONNECT_TIMEOUT_MS);
+  audio->setPinout(I2S_BCLK, I2S_LRC, I2S_DOUT);
 
-  // configure the I2S output pins
-  audio.setPinout(I2S_BCLK, I2S_LRC, I2S_DOUT);
-
-  // set the initial volume level (loaded from NVS)
   currentVolume = constrain(initialVolume, 0, VOLUME_CONTROL_STEPS);
-  audio.setVolumeSteps(VOLUME_CONTROL_STEPS);
-  audio.setVolume(currentVolume);
+  audio->setVolumeSteps(VOLUME_CONTROL_STEPS);
+  audio->setVolume(currentVolume);
   Serial.print("Initial volume set at ");
   Serial.print(currentVolume);
   Serial.println("%");
 }
 
 void playStreamUrl(const String& url) {
-  if (url.length() == 0) {
+  if (url.length() == 0 || audio == nullptr) {
     return;
   }
   currentStream = url;
   isPlaying = true;
   resetReconnectWatchdog();
   Serial.println("Playing stream: " + url);
-  audio.connecttohost(url.c_str());
+  audio->connecttohost(url.c_str());
   stateDirty = true;
 }
 
@@ -614,7 +668,9 @@ void connectChannel(int channel) {
 
 void stopPlayback() {
   Serial.println("Stopping playback");
-  audio.stopSong();
+  if (audio != nullptr) {
+    audio->stopSong();
+  }
   isPlaying = false;
   resetReconnectWatchdog();
   stateDirty = true;
@@ -667,7 +723,6 @@ void applyPendingConfigUpdates() {
         Serial.println(stations[i].url.length() > 0 ? stations[i].url : "(cleared)");
         stateDirty = true;
 
-        // If this slot is currently active & playing, switch to its updated URL immediately
         if (isPlaying && currentChannelNumber == ch && currentStream == oldUrl) {
           if (stations[i].url.length() > 0) {
             playStreamUrl(stations[i].url);
@@ -688,16 +743,46 @@ void applyPendingConfigUpdates() {
   }
 }
 
-void setup() {
-  Serial.begin(115200);
-  loadSettingsFromNVS();
+void setupButtons() {
+  pinMode(MODE_BTN_PIN, INPUT_PULLUP);
+  pinMode(CHAN_BTN_PIN, INPUT_PULLUP);
+  pinMode(VOL_UP_PIN, INPUT_PULLUP);
+  pinMode(VOL_DOWN_PIN, INPUT_PULLUP);
+
+  modeBtn.setDebounceTime(DEBOUNCE_TIME);
+  chanBtn.setDebounceTime(DEBOUNCE_TIME);
+  upVolBtn.setDebounceTime(DEBOUNCE_TIME);
+  downVolBtn.setDebounceTime(DEBOUNCE_TIME);
+}
+
+void setupRadioMode() {
+  // Release unused Bluetooth controller RAM so Wi-Fi/TLS/audio keep maximum heap
+  esp_bt_controller_mem_release(ESP_BT_MODE_BTDM);
+
+  for (int i = 0; i < NUMBER_OF_CHANNELS; i++) {
+    Serial.print("  Slot ");
+    Serial.print(i + 1);
+    Serial.print(": ");
+    Serial.print(stations[i].name);
+    Serial.print(" -> ");
+    Serial.println(stations[i].url.length() > 0 ? stations[i].url : "(not configured)");
+  }
 
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(HOSTNAME);
   WiFi.setAutoReconnect(true);
   WiFi.setSleep(false);
   WiFi.begin(ssid, password);
-  while (WiFi.status() != WL_CONNECTED) delay(500);
+
+  // Keep Mode button responsive even if Wi-Fi is temporarily unavailable
+  while (WiFi.status() != WL_CONNECTED) {
+    modeBtn.loop();
+    if (modeBtn.isReleased()) {
+      Serial.println("Mode button pressed during Wi-Fi connect");
+      switchDeviceMode(MODE_BLUETOOTH);
+    }
+    delay(50);
+  }
   WiFi.setSleep(false); // keep modem sleep disabled to avoid audio dropouts
 
   Serial.print("IP Address: ");
@@ -707,21 +792,8 @@ void setup() {
   Serial.println(" dBm");
 
   setupAudio();
-  Serial.println("------- Audio Setup Complete -------");
+  Serial.println("------- Radio Mode Ready -------");
 
-  // define pinmode for buttons
-  pinMode(CHAN_UP_PIN, INPUT_PULLUP);
-  pinMode(CHAN_DOWN_PIN, INPUT_PULLUP);
-  pinMode(VOL_UP_PIN, INPUT_PULLUP);
-  pinMode(VOL_DOWN_PIN, INPUT_PULLUP);
-
-  // set debounce time for buttons
-  upChanBtn.setDebounceTime(DEBOUNCE_TIME);
-  downChanBtn.setDebounceTime(DEBOUNCE_TIME);
-  upVolBtn.setDebounceTime(DEBOUNCE_TIME);
-  downVolBtn.setDebounceTime(DEBOUNCE_TIME);
-
-  // configure MQTT client
   mqttClient.setServer(mqtt_host, mqtt_port);
   mqttClient.setBufferSize(MQTT_BUFFER_SIZE);
   mqttClient.setSocketTimeout(MQTT_SOCKET_TIMEOUT_S);
@@ -740,8 +812,38 @@ void setup() {
   lastMqttReconnectMs = millis();
 }
 
-void loop() {
-  audio.loop();
+void setupBluetoothMode() {
+  Serial.println("Starting Bluetooth A2DP Sink Mode (Wi-Fi disabled)...");
+  WiFi.mode(WIFI_OFF);
+
+  a2dpSink = new BluetoothA2DPSink();
+  i2s_pin_config_t pinConfig = {
+    .mck_io_num = I2S_PIN_NO_CHANGE,
+    .bck_io_num = I2S_BCLK,
+    .ws_io_num = I2S_LRC,
+    .data_out_num = I2S_DOUT,
+    .data_in_num = I2S_PIN_NO_CHANGE
+  };
+  a2dpSink->set_pin_config(pinConfig);
+
+  uint8_t btVol = static_cast<uint8_t>((initialVolume * BT_VOLUME_MAX) / VOLUME_CONTROL_STEPS);
+  a2dpSink->set_volume(btVol);
+  a2dpSink->start(BT_DEVICE_NAME, true);
+
+  Serial.print("Bluetooth speaker ready as \"");
+  Serial.print(BT_DEVICE_NAME);
+  Serial.print("\" (initial BT volume: ");
+  Serial.print(btVol);
+  Serial.print("/127, free Heap: ");
+  Serial.print(ESP.getFreeHeap());
+  Serial.println(" bytes)");
+  Serial.println("------- Bluetooth Mode Ready -------");
+}
+
+void loopRadioMode() {
+  if (audio != nullptr) {
+    audio->loop();
+  }
 
   unsigned long now = millis();
 
@@ -755,26 +857,33 @@ void loop() {
     }
   }
 
+  if (switchModeRequested) {
+    switchModeRequested = false;
+    switchDeviceMode(MODE_BLUETOOTH);
+    return;
+  }
+
   // Persist and publish any config updates received over MQTT
   applyPendingConfigUpdates();
 
   // Handle physical buttons
-  int channelDirection = 0;
+  bool nextStationPressed = false;
   bool volumeUpdated = false;
 
-  upChanBtn.loop();
-  downChanBtn.loop();
+  modeBtn.loop();
+  chanBtn.loop();
   upVolBtn.loop();
   downVolBtn.loop();
 
-  if (upChanBtn.isReleased()) {
-    Serial.println("Up channel button pressed");
-    channelDirection = 1;
+  if (modeBtn.isReleased()) {
+    Serial.println("Mode button pressed -> switching to Bluetooth Mode");
+    switchDeviceMode(MODE_BLUETOOTH);
+    return;
   }
 
-  if (downChanBtn.isReleased()) {
-    Serial.println("Down channel button pressed");
-    channelDirection = -1;
+  if (chanBtn.isReleased()) {
+    Serial.println("Channel button pressed -> next station");
+    nextStationPressed = true;
   }
 
   if (upVolBtn.isReleased()) {
@@ -805,7 +914,9 @@ void loop() {
   }
 
   if (volumeUpdated) {
-    audio.setVolume(currentVolume);
+    if (audio != nullptr) {
+      audio->setVolume(currentVolume);
+    }
     Serial.print("Volume set to ");
     Serial.print(currentVolume);
     Serial.println("%");
@@ -813,10 +924,10 @@ void loop() {
   }
 
   // Apply playback / station commands (physical buttons take precedence)
-  if (channelDirection != 0) {
+  if (nextStationPressed) {
     streamChangeRequested = false;
     pendingCommand = CMD_NONE;
-    int nextCh = findNextConfiguredChannel(currentChannelNumber, channelDirection);
+    int nextCh = findNextConfiguredChannel(currentChannelNumber, 1);
     if (nextCh > 0) {
       connectChannel(nextCh);
     } else {
@@ -831,7 +942,7 @@ void loop() {
         stopPlayback();
         break;
       case CMD_PLAY:
-        if (!isPlaying || !audio.isRunning()) {
+        if (!isPlaying || (audio != nullptr && !audio->isRunning())) {
           if (currentStream.length() > 0) {
             playStreamUrl(currentStream);
           } else {
@@ -890,7 +1001,7 @@ void loop() {
         Serial.println("WiFi disconnected -> reconnecting...");
         WiFi.reconnect();
       }
-    } else if (streamLost || !audio.isRunning()) {
+    } else if (streamLost || (audio != nullptr && !audio->isRunning())) {
       streamHealthySinceMs = 0;
       if (now - lastReconnectAttemptMs >= reconnectDelayMs) {
         lastReconnectAttemptMs = now;
@@ -901,13 +1012,13 @@ void loop() {
           targetUrl = getChannelUrl(currentChannelNumber);
         }
 
-        if (targetUrl.length() > 0) {
+        if (targetUrl.length() > 0 && audio != nullptr) {
           Serial.print("Stream lost -> reconnecting (next retry in ");
           Serial.print(reconnectDelayMs / 1000);
           Serial.print("s): ");
           Serial.println(targetUrl);
-          audio.stopSong();
-          audio.connecttohost(targetUrl.c_str());
+          audio->stopSong();
+          audio->connecttohost(targetUrl.c_str());
         } else {
           isPlaying = false;
           stateDirty = true;
@@ -923,6 +1034,69 @@ void loop() {
         reconnectDelayMs = STREAM_RECONNECT_INITIAL_MS;
       }
     }
+  }
+}
+
+void loopBluetoothMode() {
+  modeBtn.loop();
+  chanBtn.loop();
+  upVolBtn.loop();
+  downVolBtn.loop();
+
+  if (modeBtn.isReleased()) {
+    Serial.println("Mode button pressed -> switching to Radio Mode");
+    switchDeviceMode(MODE_RADIO);
+    return;
+  }
+
+  if (chanBtn.isReleased() && a2dpSink != nullptr && a2dpSink->is_connected()) {
+    if (a2dpSink->get_audio_state() == ESP_A2D_AUDIO_STATE_STARTED) {
+      Serial.println("Bluetooth: Pause");
+      a2dpSink->pause();
+    } else {
+      Serial.println("Bluetooth: Play");
+      a2dpSink->play();
+    }
+  }
+
+  if (upVolBtn.isReleased() && a2dpSink != nullptr) {
+    int cur = a2dpSink->get_volume();
+    int next = constrain(cur + BT_VOLUME_BUTTON_STEP, 0, BT_VOLUME_MAX);
+    a2dpSink->set_volume(static_cast<uint8_t>(next));
+    Serial.print("Bluetooth volume set to ");
+    Serial.print(next);
+    Serial.println("/127");
+  }
+
+  if (downVolBtn.isReleased() && a2dpSink != nullptr) {
+    int cur = a2dpSink->get_volume();
+    int next = constrain(cur - BT_VOLUME_BUTTON_STEP, 0, BT_VOLUME_MAX);
+    a2dpSink->set_volume(static_cast<uint8_t>(next));
+    Serial.print("Bluetooth volume set to ");
+    Serial.print(next);
+    Serial.println("/127");
+  }
+
+  delay(10);
+}
+
+void setup() {
+  Serial.begin(115200);
+  setupButtons();
+  loadSettingsFromNVS();
+
+  if (deviceMode == MODE_BLUETOOTH) {
+    setupBluetoothMode();
+  } else {
+    setupRadioMode();
+  }
+}
+
+void loop() {
+  if (deviceMode == MODE_BLUETOOTH) {
+    loopBluetoothMode();
+  } else {
+    loopRadioMode();
   }
 }
 
