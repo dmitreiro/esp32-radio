@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <math.h>
 #include <WiFi.h>
 #include <Preferences.h>
 #include <PubSubClient.h>
@@ -113,6 +114,17 @@ int currentChannelNumber = START_CHAN;
 String currentStream = "";
 bool isPlaying = false;
 bool switchModeRequested = false;
+bool wifiStartedPlayback = false;
+
+enum BtToneEvent : uint8_t {
+  BT_TONE_NONE = 0,
+  BT_TONE_CONNECT,
+  BT_TONE_DISCONNECT
+};
+
+volatile BtToneEvent pendingBtTone = BT_TONE_NONE;
+volatile unsigned long pendingBtToneAtMs = 0;
+bool btWasConnected = false;
 
 // Pending playback commands queued by mqttCallback() for execution in loop()
 int pendingVolume = -1;
@@ -764,6 +776,108 @@ void setupButtons() {
   downVolBtn.setDebounceTime(DEBOUNCE_TIME);
 }
 
+void onBtConnectionStateChanged(esp_a2d_connection_state_t state, void* obj) {
+  (void)obj;
+  if (state == ESP_A2D_CONNECTION_STATE_CONNECTED) {
+    btWasConnected = true;
+    pendingBtTone = BT_TONE_CONNECT;
+    pendingBtToneAtMs = millis() + 120;
+  } else if (state == ESP_A2D_CONNECTION_STATE_DISCONNECTED && btWasConnected) {
+    btWasConnected = false;
+    pendingBtTone = BT_TONE_DISCONNECT;
+    pendingBtToneAtMs = millis() + 120;
+  }
+}
+
+void writeI2sSilenceMs(uint32_t sampleRate, uint16_t durationMs) {
+  constexpr size_t CHUNK_FRAMES = 256;
+  int16_t zeroBuf[CHUNK_FRAMES * 2] = {};
+  size_t totalFrames = (sampleRate * durationMs) / 1000;
+  size_t written = 0;
+  while (totalFrames > 0) {
+    size_t frames = min(CHUNK_FRAMES, totalFrames);
+    i2s_write(I2S_NUM_0, zeroBuf, frames * 2 * sizeof(int16_t), &written, portMAX_DELAY);
+    totalFrames -= frames;
+  }
+}
+
+void writeI2sToneMs(uint32_t sampleRate, float freqHz, uint16_t durationMs, float amplitude) {
+  constexpr size_t CHUNK_FRAMES = 256;
+  int16_t stereoBuf[CHUNK_FRAMES * 2];
+  size_t totalFrames = (sampleRate * durationMs) / 1000;
+  size_t attackFrames = (sampleRate * 10) / 1000;
+  size_t releaseFrames = (sampleRate * 25) / 1000;
+  if (attackFrames + releaseFrames > totalFrames) {
+    attackFrames = totalFrames / 4;
+    releaseFrames = totalFrames / 2;
+  }
+
+  float phase = 0.0f;
+  float phaseInc = (2.0f * static_cast<float>(M_PI) * freqHz) / static_cast<float>(sampleRate);
+  size_t frameIdx = 0;
+  size_t written = 0;
+
+  while (frameIdx < totalFrames) {
+    size_t frames = min(CHUNK_FRAMES, totalFrames - frameIdx);
+    for (size_t i = 0; i < frames; i++, frameIdx++) {
+      float env = 1.0f;
+      if (frameIdx < attackFrames) {
+        env = 0.5f * (1.0f - cosf(static_cast<float>(M_PI) * frameIdx / attackFrames));
+      } else if (frameIdx >= totalFrames - releaseFrames) {
+        size_t rem = totalFrames - 1 - frameIdx;
+        env = 0.5f * (1.0f - cosf(static_cast<float>(M_PI) * rem / releaseFrames));
+      }
+      // Warm fundamental + subtle 2nd harmonic (JBL-style rounded blip)
+      float sample = (0.85f * sinf(phase) + 0.15f * sinf(2.0f * phase)) * env * amplitude;
+      int16_t pcm = static_cast<int16_t>(sample * 32767.0f);
+      stereoBuf[i * 2] = pcm;
+      stereoBuf[i * 2 + 1] = pcm;
+      phase += phaseInc;
+      if (phase >= 2.0f * static_cast<float>(M_PI)) {
+        phase -= 2.0f * static_cast<float>(M_PI);
+      }
+    }
+    i2s_write(I2S_NUM_0, stereoBuf, frames * 2 * sizeof(int16_t), &written, portMAX_DELAY);
+  }
+}
+
+void playBtStatusBlip(bool connected) {
+  if (a2dpSink == nullptr) {
+    return;
+  }
+  uint32_t sr = a2dpSink->sample_rate();
+  if (sr == 0) {
+    sr = 44100;
+  }
+  int btVol = a2dpSink->get_volume();
+  float amp = (constrain(btVol, 25, BT_VOLUME_MAX) / static_cast<float>(BT_VOLUME_MAX)) * 0.35f;
+
+  Serial.println(connected ? "Bluetooth connected -> playing ascending blip"
+                           : "Bluetooth disconnected -> playing descending blip");
+
+  i2s_start(I2S_NUM_0);
+  i2s_zero_dma_buffer(I2S_NUM_0);
+  writeI2sSilenceMs(sr, 20);
+
+  if (connected) {
+    // Ascending two-tone blip (D5 -> A5)
+    writeI2sToneMs(sr, 587.33f, 95, amp);
+    writeI2sSilenceMs(sr, 20);
+    writeI2sToneMs(sr, 880.00f, 150, amp);
+  } else {
+    // Descending two-tone blip (A5 -> C5)
+    writeI2sToneMs(sr, 880.00f, 95, amp);
+    writeI2sSilenceMs(sr, 20);
+    writeI2sToneMs(sr, 523.25f, 165, amp);
+  }
+
+  writeI2sSilenceMs(sr, 60);
+  i2s_zero_dma_buffer(I2S_NUM_0);
+  if (a2dpSink->get_audio_state() != ESP_A2D_AUDIO_STATE_STARTED) {
+    i2s_stop(I2S_NUM_0);
+  }
+}
+
 void setupRadioMode() {
   // Release unused Bluetooth controller RAM so Wi-Fi/TLS/audio keep maximum heap
   esp_bt_controller_mem_release(ESP_BT_MODE_BTDM);
@@ -777,57 +891,36 @@ void setupRadioMode() {
     Serial.println(stations[i].url.length() > 0 ? stations[i].url : "(not configured)");
   }
 
-  WiFi.mode(WIFI_STA);
-  WiFi.setHostname(HOSTNAME);
-  WiFi.setAutoReconnect(true);
-  WiFi.setSleep(false);
-  WiFi.begin(ssid, password);
-
-  // Keep Mode button responsive even if Wi-Fi is temporarily unavailable
-  while (WiFi.status() != WL_CONNECTED) {
-    modeBtn.loop();
-    if (modeBtn.isReleased()) {
-      Serial.println("Mode button pressed during Wi-Fi connect");
-      switchDeviceMode(MODE_BLUETOOTH);
-    }
-    delay(50);
-  }
-  WiFi.setSleep(false); // keep modem sleep disabled to avoid audio dropouts
-
-  Serial.print("IP Address: ");
-  Serial.println(WiFi.localIP());
-  Serial.print("WiFi RSSI: ");
-  Serial.print(WiFi.RSSI());
-  Serial.println(" dBm");
-
   setupAudio();
-  Serial.println("------- Radio Mode Ready -------");
 
   mqttClient.setServer(mqtt_host, mqtt_port);
   mqttClient.setBufferSize(MQTT_BUFFER_SIZE);
   mqttClient.setSocketTimeout(MQTT_SOCKET_TIMEOUT_S);
   mqttClient.setCallback(mqttCallback);
 
-  int initialChannel = findFirstConfiguredChannel();
-  if (initialChannel > 0) {
-    connectChannel(initialChannel);
-  } else {
-    Serial.print("No radio stations configured yet — configure Station 1-");
-    Serial.print(NUMBER_OF_CHANNELS);
-    Serial.println(" URLs in Home Assistant.");
-  }
+  // Start Wi-Fi non-blocking so the Mode button works instantly even without Wi-Fi
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname(HOSTNAME);
+  WiFi.setAutoReconnect(true);
+  WiFi.setSleep(false);
+  WiFi.begin(ssid, password);
+  lastWifiReconnectMs = millis();
+  wifiStartedPlayback = false;
 
-  connectMqtt();
-  lastMqttReconnectMs = millis();
+  Serial.println("Connecting to Wi-Fi (press Mode button anytime to switch to Bluetooth)...");
 }
 
 void setupBluetoothMode() {
   Serial.println("Starting Bluetooth A2DP Sink Mode (Wi-Fi disabled)...");
   WiFi.mode(WIFI_OFF);
 
+  btWasConnected = false;
+  pendingBtTone = BT_TONE_NONE;
+
   a2dpSink = new BluetoothA2DPSink();
   a2dpSink->set_task_core(1);
   a2dpSink->set_task_priority(configMAX_PRIORITIES - 3);
+  a2dpSink->set_on_connection_state_changed(onBtConnectionStateChanged);
 
   // Larger I2S DMA buffer (16 x 512 frames = ~186 ms at 44.1 kHz, 16x default)
   // plus APLL clock to eliminate Bluetooth A2DP dropouts and clock drift
@@ -878,26 +971,7 @@ void loopRadioMode() {
 
   unsigned long now = millis();
 
-  // Keep MQTT alive without blocking playback
-  if (WiFi.status() == WL_CONNECTED) {
-    if (mqttClient.connected()) {
-      mqttClient.loop();
-    } else if (now - lastMqttReconnectMs >= MQTT_RECONNECT_MS) {
-      lastMqttReconnectMs = now;
-      connectMqtt();
-    }
-  }
-
-  if (switchModeRequested) {
-    switchModeRequested = false;
-    switchDeviceMode(MODE_BLUETOOTH);
-    return;
-  }
-
-  // Persist and publish any config updates received over MQTT
-  applyPendingConfigUpdates();
-
-  // Handle physical buttons
+  // Handle physical buttons FIRST so Mode button is instant even with no Wi-Fi
   bool nextStationPressed = false;
   bool volumeUpdated = false;
 
@@ -934,6 +1008,67 @@ void loopRadioMode() {
       volumeUpdated = true;
     }
   }
+
+  // Non-blocking initial Wi-Fi connection bring-up
+  if (!wifiStartedPlayback) {
+    if (WiFi.status() == WL_CONNECTED) {
+      wifiStartedPlayback = true;
+      WiFi.setSleep(false); // keep modem sleep disabled to avoid audio dropouts
+
+      Serial.print("IP Address: ");
+      Serial.println(WiFi.localIP());
+      Serial.print("WiFi RSSI: ");
+      Serial.print(WiFi.RSSI());
+      Serial.println(" dBm");
+      Serial.println("------- Radio Mode Ready -------");
+
+      int initialChannel = findFirstConfiguredChannel();
+      if (initialChannel > 0) {
+        connectChannel(initialChannel);
+      } else {
+        Serial.print("No radio stations configured yet — configure Station 1-");
+        Serial.print(NUMBER_OF_CHANNELS);
+        Serial.println(" URLs in Home Assistant.");
+      }
+
+      connectMqtt();
+      lastMqttReconnectMs = now;
+    } else {
+      if (volumeUpdated) {
+        if (audio != nullptr) {
+          audio->setVolume(currentVolume);
+        }
+        Serial.print("Volume set to ");
+        Serial.print(currentVolume);
+        Serial.println("%");
+      }
+      if (now - lastWifiReconnectMs >= WIFI_RECONNECT_INTERVAL_MS) {
+        lastWifiReconnectMs = now;
+        Serial.println("Still waiting for Wi-Fi -> retrying...");
+        WiFi.reconnect();
+      }
+      return;
+    }
+  }
+
+  // Keep MQTT alive without blocking playback
+  if (WiFi.status() == WL_CONNECTED) {
+    if (mqttClient.connected()) {
+      mqttClient.loop();
+    } else if (now - lastMqttReconnectMs >= MQTT_RECONNECT_MS) {
+      lastMqttReconnectMs = now;
+      connectMqtt();
+    }
+  }
+
+  if (switchModeRequested) {
+    switchModeRequested = false;
+    switchDeviceMode(MODE_BLUETOOTH);
+    return;
+  }
+
+  // Persist and publish any config updates received over MQTT
+  applyPendingConfigUpdates();
 
   // Apply pending MQTT volume command
   if (pendingVolume >= 0) {
@@ -1073,6 +1208,12 @@ void loopBluetoothMode() {
   chanBtn.loop();
   upVolBtn.loop();
   downVolBtn.loop();
+
+  if (pendingBtTone != BT_TONE_NONE && static_cast<long>(millis() - pendingBtToneAtMs) >= 0) {
+    BtToneEvent ev = pendingBtTone;
+    pendingBtTone = BT_TONE_NONE;
+    playBtStatusBlip(ev == BT_TONE_CONNECT);
+  }
 
   if (modeBtn.isReleased()) {
     Serial.println("Mode button pressed -> switching to Radio Mode");
