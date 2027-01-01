@@ -39,6 +39,7 @@ Originally based on pgiacalo's [ESP32 I2S WiFi Radio](https://github.com/pgiacal
 | Station / Play-Pause (`CHAN_BTN_PIN`) | `17` | Button → `GND` (Radio: next station · Bluetooth: play/pause) |
 | Volume Up (`VOL_UP_PIN`) | `16` | Button → `GND` (both modes) |
 | Volume Down (`VOL_DOWN_PIN`) | `4` | Button → `GND` (both modes) |
+| Status LED (`STATUS_LED_PIN`) | `2` | Onboard blue LED (blinks while connecting, solid when steady, off when idle) |
 
 ---
 

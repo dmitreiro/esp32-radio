@@ -58,7 +58,9 @@
 #define SLOW_STREAM_THRESHOLD        5      // reconnect if >=5 slow warnings within window
 #define WIFI_RECONNECT_INTERVAL_MS   10000
 
-// define pins for buttons
+// define pins for buttons & onboard status LED
+#define STATUS_LED_PIN               2   // onboard blue LED on ESP32 DevKit
+#define LED_BLINK_INTERVAL_MS        300
 #define MODE_BTN_PIN                 5   // switches between Radio Mode and Bluetooth Mode
 #define CHAN_BTN_PIN                 17  // Radio: next station | Bluetooth: play/pause
 #define VOL_UP_PIN                   16  // increases volume (both modes)
@@ -74,6 +76,12 @@
 enum DeviceMode : uint8_t {
   MODE_RADIO = 0,
   MODE_BLUETOOTH = 1
+};
+
+enum LedPattern : uint8_t {
+  LED_OFF = 0,
+  LED_SOLID,
+  LED_BLINK
 };
 
 struct RadioStation {
@@ -229,9 +237,34 @@ void saveStationUrlToNVS(int channel, const String& url) {
   prefs.end();
 }
 
+void updateStatusLed(LedPattern pattern) {
+  static unsigned long lastToggleMs = 0;
+  static bool ledState = false;
+
+  if (pattern == LED_OFF) {
+    if (ledState) {
+      ledState = false;
+      digitalWrite(STATUS_LED_PIN, LOW);
+    }
+  } else if (pattern == LED_SOLID) {
+    if (!ledState) {
+      ledState = true;
+      digitalWrite(STATUS_LED_PIN, HIGH);
+    }
+  } else {
+    unsigned long now = millis();
+    if (now - lastToggleMs >= LED_BLINK_INTERVAL_MS) {
+      lastToggleMs = now;
+      ledState = !ledState;
+      digitalWrite(STATUS_LED_PIN, ledState ? HIGH : LOW);
+    }
+  }
+}
+
 void switchDeviceMode(DeviceMode nextMode) {
   Serial.print("Switching mode to: ");
   Serial.println(nextMode == MODE_BLUETOOTH ? "BLUETOOTH" : "RADIO");
+  digitalWrite(STATUS_LED_PIN, LOW);
 
   if (deviceMode == MODE_RADIO) {
     if (audio != nullptr) {
@@ -765,6 +798,9 @@ void applyPendingConfigUpdates() {
 }
 
 void setupButtons() {
+  pinMode(STATUS_LED_PIN, OUTPUT);
+  digitalWrite(STATUS_LED_PIN, LOW);
+
   pinMode(MODE_BTN_PIN, INPUT_PULLUP);
   pinMode(CHAN_BTN_PIN, INPUT_PULLUP);
   pinMode(VOL_UP_PIN, INPUT_PULLUP);
@@ -1046,6 +1082,7 @@ void loopRadioMode() {
         Serial.println("Still waiting for Wi-Fi -> retrying...");
         WiFi.reconnect();
       }
+      updateStatusLed(LED_BLINK);
       return;
     }
   }
@@ -1200,6 +1237,17 @@ void loopRadioMode() {
       }
     }
   }
+
+  // Update onboard blue LED: blink while connecting Wi-Fi/stream, solid when steady, off when idle
+  if (WiFi.status() != WL_CONNECTED) {
+    updateStatusLed(LED_BLINK);
+  } else if (!isPlaying) {
+    updateStatusLed(LED_OFF);
+  } else if (streamLost || audio == nullptr || !audio->isRunning()) {
+    updateStatusLed(LED_BLINK);
+  } else {
+    updateStatusLed(LED_SOLID);
+  }
 }
 
 void loopBluetoothMode() {
@@ -1207,6 +1255,8 @@ void loopBluetoothMode() {
   chanBtn.loop();
   upVolBtn.loop();
   downVolBtn.loop();
+
+  updateStatusLed((a2dpSink != nullptr && a2dpSink->is_connected()) ? LED_SOLID : LED_BLINK);
 
   if (pendingBtTone != BT_TONE_NONE && static_cast<long>(millis() - pendingBtToneAtMs) >= 0) {
     BtToneEvent ev = pendingBtTone;
