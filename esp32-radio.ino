@@ -764,15 +764,17 @@ void playStreamUrl(const String& url) {
 
 void streamVoiceSamplesToI2s(const int16_t* samples, size_t sampleCount, int volumePercent) {
   // Keep announcement clearly audible even at low volume, without clipping
-  float gain = (constrain(volumePercent, 15, 100) / 100.0f) * 0.5f;
+  float gain = (constrain(volumePercent, 25, 100) / 100.0f) * 0.65f;
 
   constexpr size_t CHUNK_FRAMES = 256;
   int16_t stereoBuf[CHUNK_FRAMES * 2];
   size_t bytesWritten = 0;
 
-  // Brief leading silence so external DAC unmutes cleanly
+  // ~160 ms leading silence so external I2S DAC locks cleanly onto 16 kHz clock
   memset(stereoBuf, 0, sizeof(stereoBuf));
-  i2s_write(I2S_NUM_0, stereoBuf, sizeof(stereoBuf), &bytesWritten, portMAX_DELAY);
+  for (int i = 0; i < 10; i++) {
+    i2s_write(I2S_NUM_0, stereoBuf, sizeof(stereoBuf), &bytesWritten, portMAX_DELAY);
+  }
 
   for (size_t offset = 0; offset < sampleCount; offset += CHUNK_FRAMES) {
     size_t frames = min(CHUNK_FRAMES, sampleCount - offset);
@@ -785,9 +787,9 @@ void streamVoiceSamplesToI2s(const int16_t* samples, size_t sampleCount, int vol
     i2s_write(I2S_NUM_0, stereoBuf, frames * 2 * sizeof(int16_t), &bytesWritten, portMAX_DELAY);
   }
 
-  // Trailing silence so DMA finishes playing cleanly
+  // ~130 ms trailing silence so DMA finishes playing the entire final consonant
   memset(stereoBuf, 0, sizeof(stereoBuf));
-  for (int i = 0; i < 6; i++) {
+  for (int i = 0; i < 8; i++) {
     i2s_write(I2S_NUM_0, stereoBuf, sizeof(stereoBuf), &bytesWritten, portMAX_DELAY);
   }
   i2s_zero_dma_buffer(I2S_NUM_0);
