@@ -873,9 +873,8 @@ void playBtStatusBlip(bool connected) {
 
   writeI2sSilenceMs(sr, 60);
   i2s_zero_dma_buffer(I2S_NUM_0);
-  if (a2dpSink->get_audio_state() != ESP_A2D_AUDIO_STATE_STARTED) {
-    i2s_stop(I2S_NUM_0);
-  }
+  // Leave I2S_NUM_0 running (with zeroed DMA buffer + tx_desc_auto_clear) so
+  // BluetoothA2DPSink's cached is_i2s_active state never gets out of sync.
 }
 
 void setupRadioMode() {
