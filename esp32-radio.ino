@@ -61,11 +61,12 @@
 // define pins for buttons & onboard status LED
 #define STATUS_LED_PIN               2   // onboard blue LED on ESP32 DevKit
 #define LED_BLINK_INTERVAL_MS        300
-#define MODE_BTN_PIN                 5   // switches between Radio Mode and Bluetooth Mode
-#define CHAN_BTN_PIN                 17  // Radio: next station | Bluetooth: play/pause
-#define VOL_UP_PIN                   16  // increases volume (both modes)
-#define VOL_DOWN_PIN                 4   // decreases volume (both modes)
+#define MODE_BTN_PIN                 5   // Button 4: switches Radio <-> Bluetooth mode
+#define PLAY_PAUSE_PIN               17  // Button 3: Play / Pause toggle (both modes)
+#define VOL_UP_PIN                   16  // Button 2: short=Vol+, hold=Next station/track
+#define VOL_DOWN_PIN                 4   // Button 1: short=Vol-, hold=Prev station/track
 #define DEBOUNCE_TIME                50  // button debounce time
+#define LONG_PRESS_MS                600 // continuous hold threshold for next/prev
 
 // stream channels
 #define NUMBER_OF_CHANNELS           8
@@ -84,6 +85,18 @@ enum LedPattern : uint8_t {
   LED_BLINK
 };
 
+enum ButtonEvent : uint8_t {
+  BTN_NONE = 0,
+  BTN_SHORT_PRESS,
+  BTN_LONG_PRESS
+};
+
+struct HoldButtonState {
+  bool isDown = false;
+  bool longFired = false;
+  unsigned long pressedAtMs = 0;
+};
+
 struct RadioStation {
   String name;
   String url;
@@ -91,9 +104,11 @@ struct RadioStation {
 
 // create buttons
 ezButton modeBtn(MODE_BTN_PIN);
-ezButton chanBtn(CHAN_BTN_PIN);
+ezButton playPauseBtn(PLAY_PAUSE_PIN);
 ezButton upVolBtn(VOL_UP_PIN);
 ezButton downVolBtn(VOL_DOWN_PIN);
+HoldButtonState upVolHoldState;
+HoldButtonState downVolHoldState;
 
 // storage & network objects (Audio and BluetoothA2DPSink allocated exclusively per mode)
 Preferences prefs;
@@ -114,6 +129,7 @@ enum PlaybackCommand {
 // Persistent settings (loaded from NVS on boot, editable via Home Assistant MQTT)
 DeviceMode deviceMode = MODE_RADIO;
 int initialVolume = DEFAULT_INITIAL_VOLUME;
+int lastChannel = START_CHAN;
 RadioStation stations[NUMBER_OF_CHANNELS];
 
 // Runtime playback state (all accessed from loop())
@@ -192,6 +208,7 @@ void loadSettingsFromNVS() {
                    ? MODE_BLUETOOTH
                    : MODE_RADIO;
   initialVolume = constrain(prefs.getInt("init_vol", DEFAULT_INITIAL_VOLUME), 0, VOLUME_CONTROL_STEPS);
+  lastChannel = constrain(prefs.getInt("last_ch", START_CHAN), 1, NUMBER_OF_CHANNELS);
   for (int i = 0; i < NUMBER_OF_CHANNELS; i++) {
     int ch = i + 1;
     String savedName = prefs.getString(nvsNameKey(ch).c_str(), defaultStationName(ch));
@@ -206,11 +223,14 @@ void loadSettingsFromNVS() {
   prefs.end();
 
   currentVolume = initialVolume;
+  currentChannelNumber = lastChannel;
   Serial.print("Boot mode: ");
   Serial.println(deviceMode == MODE_BLUETOOTH ? "BLUETOOTH" : "RADIO");
   Serial.print("Loaded initial volume from NVS: ");
   Serial.print(initialVolume);
   Serial.println("%");
+  Serial.print("Loaded last radio channel from NVS: #");
+  Serial.println(lastChannel);
 }
 
 void saveBootModeToNVS(DeviceMode mode) {
@@ -222,6 +242,16 @@ void saveBootModeToNVS(DeviceMode mode) {
 void saveInitialVolumeToNVS(int val) {
   prefs.begin(NVS_NAMESPACE, false);
   prefs.putInt("init_vol", val);
+  prefs.end();
+}
+
+void saveLastChannelToNVS(int channel) {
+  if (channel < 1 || channel > NUMBER_OF_CHANNELS || channel == lastChannel) {
+    return;
+  }
+  lastChannel = channel;
+  prefs.begin(NVS_NAMESPACE, false);
+  prefs.putInt("last_ch", channel);
   prefs.end();
 }
 
@@ -338,6 +368,27 @@ int findNextConfiguredChannel(int fromChannel, int direction) {
   return 0;
 }
 
+ButtonEvent pollHoldButton(ezButton& btn, HoldButtonState& st) {
+  if (btn.isPressed()) {
+    st.isDown = true;
+    st.longFired = false;
+    st.pressedAtMs = millis();
+  }
+  if (st.isDown && !st.longFired && (millis() - st.pressedAtMs >= LONG_PRESS_MS)) {
+    st.longFired = true;
+    return BTN_LONG_PRESS;
+  }
+  if (btn.isReleased()) {
+    bool wasShort = st.isDown && !st.longFired;
+    st.isDown = false;
+    st.longFired = false;
+    if (wasShort) {
+      return BTN_SHORT_PRESS;
+    }
+  }
+  return BTN_NONE;
+}
+
 int findFirstConfiguredChannel() {
   if (stations[START_CHAN - 1].url.length() > 0) {
     return START_CHAN;
@@ -348,6 +399,14 @@ int findFirstConfiguredChannel() {
     }
   }
   return 0;
+}
+
+int findStartupChannel() {
+  if (lastChannel >= 1 && lastChannel <= NUMBER_OF_CHANNELS &&
+      stations[lastChannel - 1].url.length() > 0) {
+    return lastChannel;
+  }
+  return findFirstConfiguredChannel();
 }
 
 String escapeJson(const String& input) {
@@ -703,7 +762,51 @@ void playStreamUrl(const String& url) {
   stateDirty = true;
 }
 
-void connectChannel(int channel) {
+void streamVoiceSamplesToI2s(const int16_t* samples, size_t sampleCount, int volumePercent) {
+  // Keep announcement clearly audible even at low volume, without clipping
+  float gain = (constrain(volumePercent, 15, 100) / 100.0f) * 0.5f;
+
+  constexpr size_t CHUNK_FRAMES = 256;
+  int16_t stereoBuf[CHUNK_FRAMES * 2];
+  size_t bytesWritten = 0;
+
+  // Brief leading silence so external DAC unmutes cleanly
+  memset(stereoBuf, 0, sizeof(stereoBuf));
+  i2s_write(I2S_NUM_0, stereoBuf, sizeof(stereoBuf), &bytesWritten, portMAX_DELAY);
+
+  for (size_t offset = 0; offset < sampleCount; offset += CHUNK_FRAMES) {
+    size_t frames = min(CHUNK_FRAMES, sampleCount - offset);
+    for (size_t i = 0; i < frames; i++) {
+      int16_t raw = static_cast<int16_t>(pgm_read_word(&samples[offset + i]));
+      int16_t scaled = static_cast<int16_t>(raw * gain);
+      stereoBuf[i * 2] = scaled;
+      stereoBuf[i * 2 + 1] = scaled;
+    }
+    i2s_write(I2S_NUM_0, stereoBuf, frames * 2 * sizeof(int16_t), &bytesWritten, portMAX_DELAY);
+  }
+
+  // Trailing silence so DMA finishes playing cleanly
+  memset(stereoBuf, 0, sizeof(stereoBuf));
+  for (int i = 0; i < 6; i++) {
+    i2s_write(I2S_NUM_0, stereoBuf, sizeof(stereoBuf), &bytesWritten, portMAX_DELAY);
+  }
+  i2s_zero_dma_buffer(I2S_NUM_0);
+}
+
+void playChannelVoicePrompt(int channel, int volumePercent) {
+  if (channel < 1 || channel > NUMBER_OF_CHANNELS) {
+    return;
+  }
+  Serial.print("Announcing channel #");
+  Serial.println(channel);
+  i2s_set_sample_rates(I2S_NUM_0, VOICE_PROMPT_SAMPLE_RATE);
+  i2s_start(I2S_NUM_0);
+  i2s_zero_dma_buffer(I2S_NUM_0);
+  streamVoiceSamplesToI2s(voice_channel_clips[channel - 1], voice_channel_lens[channel - 1], volumePercent);
+  i2s_set_sample_rates(I2S_NUM_0, 44100);
+}
+
+void connectChannel(int channel, bool announce) {
   const String& url = getChannelUrl(channel);
   if (url.length() == 0) {
     Serial.print("Channel #");
@@ -712,11 +815,16 @@ void connectChannel(int channel) {
     return;
   }
   currentChannelNumber = channel;
+  saveLastChannelToNVS(channel);
   Serial.print("Playing Channel #");
   Serial.print(currentChannelNumber);
   Serial.print(" (");
   Serial.print(stations[channel - 1].name);
   Serial.println(")");
+  if (announce && audio != nullptr) {
+    audio->stopSong();
+    playChannelVoicePrompt(channel, currentVolume);
+  }
   playStreamUrl(url);
 }
 
@@ -802,12 +910,12 @@ void setupButtons() {
   digitalWrite(STATUS_LED_PIN, LOW);
 
   pinMode(MODE_BTN_PIN, INPUT_PULLUP);
-  pinMode(CHAN_BTN_PIN, INPUT_PULLUP);
+  pinMode(PLAY_PAUSE_PIN, INPUT_PULLUP);
   pinMode(VOL_UP_PIN, INPUT_PULLUP);
   pinMode(VOL_DOWN_PIN, INPUT_PULLUP);
 
   modeBtn.setDebounceTime(DEBOUNCE_TIME);
-  chanBtn.setDebounceTime(DEBOUNCE_TIME);
+  playPauseBtn.setDebounceTime(DEBOUNCE_TIME);
   upVolBtn.setDebounceTime(DEBOUNCE_TIME);
   downVolBtn.setDebounceTime(DEBOUNCE_TIME);
 }
@@ -1007,11 +1115,12 @@ void loopRadioMode() {
   unsigned long now = millis();
 
   // Handle physical buttons FIRST so Mode button is instant even with no Wi-Fi
-  bool nextStationPressed = false;
+  int channelDirection = 0;
+  bool togglePlaybackPressed = false;
   bool volumeUpdated = false;
 
   modeBtn.loop();
-  chanBtn.loop();
+  playPauseBtn.loop();
   upVolBtn.loop();
   downVolBtn.loop();
 
@@ -1021,27 +1130,35 @@ void loopRadioMode() {
     return;
   }
 
-  if (chanBtn.isReleased()) {
-    Serial.println("Channel button pressed -> next station");
-    nextStationPressed = true;
+  if (playPauseBtn.isReleased()) {
+    Serial.println("Play/Pause button pressed");
+    togglePlaybackPressed = true;
   }
 
-  if (upVolBtn.isReleased()) {
-    Serial.println("Up volume button pressed");
+  ButtonEvent upEvt = pollHoldButton(upVolBtn, upVolHoldState);
+  if (upEvt == BTN_SHORT_PRESS) {
+    Serial.println("Volume Up short press");
     int newVolume = constrain(currentVolume + VOLUME_BUTTON_STEP, 0, VOLUME_CONTROL_STEPS);
     if (newVolume != currentVolume) {
       currentVolume = newVolume;
       volumeUpdated = true;
     }
+  } else if (upEvt == BTN_LONG_PRESS) {
+    Serial.println("Volume Up long press -> next station");
+    channelDirection = 1;
   }
 
-  if (downVolBtn.isReleased()) {
-    Serial.println("Down volume button pressed");
+  ButtonEvent downEvt = pollHoldButton(downVolBtn, downVolHoldState);
+  if (downEvt == BTN_SHORT_PRESS) {
+    Serial.println("Volume Down short press");
     int newVolume = constrain(currentVolume - VOLUME_BUTTON_STEP, 0, VOLUME_CONTROL_STEPS);
     if (newVolume != currentVolume) {
       currentVolume = newVolume;
       volumeUpdated = true;
     }
+  } else if (downEvt == BTN_LONG_PRESS) {
+    Serial.println("Volume Down long press -> previous station");
+    channelDirection = -1;
   }
 
   // Non-blocking initial Wi-Fi connection bring-up
@@ -1057,9 +1174,9 @@ void loopRadioMode() {
       Serial.println(" dBm");
       Serial.println("------- Radio Mode Ready -------");
 
-      int initialChannel = findFirstConfiguredChannel();
+      int initialChannel = findStartupChannel();
       if (initialChannel > 0) {
-        connectChannel(initialChannel);
+        connectChannel(initialChannel, false);
       } else {
         Serial.print("No radio stations configured yet — configure Station 1-");
         Serial.print(NUMBER_OF_CHANNELS);
@@ -1126,14 +1243,25 @@ void loopRadioMode() {
   }
 
   // Apply playback / station commands (physical buttons take precedence)
-  if (nextStationPressed) {
+  if (channelDirection != 0) {
     streamChangeRequested = false;
     pendingCommand = CMD_NONE;
-    int nextCh = findNextConfiguredChannel(currentChannelNumber, 1);
-    if (nextCh > 0) {
-      connectChannel(nextCh);
+    int targetCh = findNextConfiguredChannel(currentChannelNumber, channelDirection);
+    if (targetCh > 0) {
+      connectChannel(targetCh, true);
     } else {
       Serial.println("No configured stations available");
+    }
+  } else if (togglePlaybackPressed) {
+    streamChangeRequested = false;
+    pendingCommand = CMD_NONE;
+    if (isPlaying) {
+      stopPlayback();
+    } else if (currentStream.length() > 0) {
+      playStreamUrl(currentStream);
+    } else {
+      int ch = findStartupChannel();
+      if (ch > 0) connectChannel(ch, false);
     }
   } else if (pendingCommand != CMD_NONE) {
     PlaybackCommand cmd = pendingCommand;
@@ -1148,8 +1276,8 @@ void loopRadioMode() {
           if (currentStream.length() > 0) {
             playStreamUrl(currentStream);
           } else {
-            int ch = findFirstConfiguredChannel();
-            if (ch > 0) connectChannel(ch);
+            int ch = findStartupChannel();
+            if (ch > 0) connectChannel(ch, false);
           }
         }
         break;
@@ -1159,18 +1287,18 @@ void loopRadioMode() {
         } else if (currentStream.length() > 0) {
           playStreamUrl(currentStream);
         } else {
-          int ch = findFirstConfiguredChannel();
-          if (ch > 0) connectChannel(ch);
+          int ch = findStartupChannel();
+          if (ch > 0) connectChannel(ch, false);
         }
         break;
       case CMD_NEXT: {
         int nextCh = findNextConfiguredChannel(currentChannelNumber, 1);
-        if (nextCh > 0) connectChannel(nextCh);
+        if (nextCh > 0) connectChannel(nextCh, true);
         break;
       }
       case CMD_PREV: {
         int prevCh = findNextConfiguredChannel(currentChannelNumber, -1);
-        if (prevCh > 0) connectChannel(prevCh);
+        if (prevCh > 0) connectChannel(prevCh, true);
         break;
       }
       default:
@@ -1182,9 +1310,10 @@ void loopRadioMode() {
     streamChangeRequested = false;
     pendingChannel = 0;
     if (ch > 0) {
-      currentChannelNumber = ch;
+      connectChannel(ch, true);
+    } else {
+      playStreamUrl(nextUrl);
     }
-    playStreamUrl(nextUrl);
   }
 
   // Publish state immediately on change, or periodically for diagnostics
@@ -1252,7 +1381,7 @@ void loopRadioMode() {
 
 void loopBluetoothMode() {
   modeBtn.loop();
-  chanBtn.loop();
+  playPauseBtn.loop();
   upVolBtn.loop();
   downVolBtn.loop();
 
@@ -1270,7 +1399,7 @@ void loopBluetoothMode() {
     return;
   }
 
-  if (chanBtn.isReleased() && a2dpSink != nullptr && a2dpSink->is_connected()) {
+  if (playPauseBtn.isReleased() && a2dpSink != nullptr && a2dpSink->is_connected()) {
     if (a2dpSink->get_audio_state() == ESP_A2D_AUDIO_STATE_STARTED) {
       Serial.println("Bluetooth: Pause");
       a2dpSink->pause();
@@ -1280,22 +1409,30 @@ void loopBluetoothMode() {
     }
   }
 
-  if (upVolBtn.isReleased() && a2dpSink != nullptr) {
+  ButtonEvent upEvt = pollHoldButton(upVolBtn, upVolHoldState);
+  if (upEvt == BTN_SHORT_PRESS && a2dpSink != nullptr) {
     int cur = a2dpSink->get_volume();
     int next = constrain(cur + BT_VOLUME_BUTTON_STEP, 0, BT_VOLUME_MAX);
     a2dpSink->set_volume(static_cast<uint8_t>(next));
     Serial.print("Bluetooth volume set to ");
     Serial.print(next);
     Serial.println("/127");
+  } else if (upEvt == BTN_LONG_PRESS && a2dpSink != nullptr && a2dpSink->is_connected()) {
+    Serial.println("Bluetooth: Next track");
+    a2dpSink->next();
   }
 
-  if (downVolBtn.isReleased() && a2dpSink != nullptr) {
+  ButtonEvent downEvt = pollHoldButton(downVolBtn, downVolHoldState);
+  if (downEvt == BTN_SHORT_PRESS && a2dpSink != nullptr) {
     int cur = a2dpSink->get_volume();
     int next = constrain(cur - BT_VOLUME_BUTTON_STEP, 0, BT_VOLUME_MAX);
     a2dpSink->set_volume(static_cast<uint8_t>(next));
     Serial.print("Bluetooth volume set to ");
     Serial.print(next);
     Serial.println("/127");
+  } else if (downEvt == BTN_LONG_PRESS && a2dpSink != nullptr && a2dpSink->is_connected()) {
+    Serial.println("Bluetooth: Previous track");
+    a2dpSink->previous();
   }
 
   delay(10);
@@ -1331,35 +1468,7 @@ void playVoicePrompt(const int16_t* samples, size_t sampleCount, int volumePerce
   }
   i2s_set_pin(I2S_NUM_0, &pinConfig);
   i2s_zero_dma_buffer(I2S_NUM_0);
-
-  // Keep announcement clearly audible even at low initial volume, without clipping
-  float gain = (constrain(volumePercent, 15, 100) / 100.0f) * 0.5f;
-
-  constexpr size_t CHUNK_FRAMES = 256;
-  int16_t stereoBuf[CHUNK_FRAMES * 2];
-  size_t bytesWritten = 0;
-
-  // Brief leading silence so external DAC unmutes cleanly
-  memset(stereoBuf, 0, sizeof(stereoBuf));
-  i2s_write(I2S_NUM_0, stereoBuf, sizeof(stereoBuf), &bytesWritten, portMAX_DELAY);
-
-  for (size_t offset = 0; offset < sampleCount; offset += CHUNK_FRAMES) {
-    size_t frames = min(CHUNK_FRAMES, sampleCount - offset);
-    for (size_t i = 0; i < frames; i++) {
-      int16_t raw = static_cast<int16_t>(pgm_read_word(&samples[offset + i]));
-      int16_t scaled = static_cast<int16_t>(raw * gain);
-      stereoBuf[i * 2] = scaled;
-      stereoBuf[i * 2 + 1] = scaled;
-    }
-    i2s_write(I2S_NUM_0, stereoBuf, frames * 2 * sizeof(int16_t), &bytesWritten, portMAX_DELAY);
-  }
-
-  // Trailing silence so DMA finishes playing before uninstalling I2S
-  memset(stereoBuf, 0, sizeof(stereoBuf));
-  for (int i = 0; i < 6; i++) {
-    i2s_write(I2S_NUM_0, stereoBuf, sizeof(stereoBuf), &bytesWritten, portMAX_DELAY);
-  }
-  i2s_zero_dma_buffer(I2S_NUM_0);
+  streamVoiceSamplesToI2s(samples, sampleCount, volumePercent);
   i2s_driver_uninstall(I2S_NUM_0);
 }
 

@@ -8,14 +8,14 @@ Originally based on pgiacalo's [ESP32 I2S WiFi Radio](https://github.com/pgiacal
 
 ## :open_book: Features
 
-- **Dual-Mode Operation (Wi-Fi Radio / Bluetooth Speaker):** Always boots in **Wi-Fi Radio Mode** on power-on with offline voice prompts (*"Radio mode"* / *"Bluetooth mode"* stored in `PROGMEM`) and non-blocking Wi-Fi connect so the physical **Mode** button (GPIO 5) works immediately even without Wi-Fi. In Bluetooth Mode (`ESP32 Radio`), plays an ascending two-tone blip on connect and a descending blip on disconnect.
+- **Dual-Mode Operation (Wi-Fi Radio / Bluetooth Speaker):** Always boots in **Wi-Fi Radio Mode** on power-on (resuming the last selected radio channel saved in NVS) with offline voice prompts (*"Radio mode"*, *"Bluetooth mode"*, and *"One"*–*"Eight"* on channel change, stored in `PROGMEM`) and non-blocking Wi-Fi connect so the physical **Mode** button (GPIO 5) works immediately even without Wi-Fi. In Bluetooth Mode (`ESP32 Radio`), plays an ascending two-tone blip on connect and a descending blip on disconnect.
 - **Internet Radio Streaming:** Supports HTTP/HTTPS MP3, AAC, and `.pls` streams via `ESP32-audioI2S`.
 - **Home Assistant MQTT Auto-Discovery:** Automatically registers an **ESP32 Radio** device with:
   - **Controls:** Playback switch, Volume slider (`0–100%`), dynamic Station selector, Next/Previous Station buttons, **Bluetooth Mode** button, and one-off Custom Stream URL input.
   - **Configuration (saved in ESP32 NVS flash):** Initial boot volume and **8 customizable radio station slots** (`Name` + `URL`) editable straight from Home Assistant — survives power cycles with zero hardcoded stations in firmware.
   - **Diagnostics:** Wi-Fi RSSI (dBm), Free Heap (bytes), and MQTT LWT online/offline availability.
 - **Unified Home Assistant Media Player:** Includes a ready-to-use package ([homeassistant/esp32_radio.yaml](homeassistant/esp32_radio.yaml)) exposing `media_player.esp32_radio` for HA's Media Control card, voice assistants, and schedule automations.
-- **Physical Controls:** 4 debounced push buttons: `Mode` (Radio ↔ Bluetooth), `Channel / Play-Pause`, `Volume Up`, `Volume Down`.
+- **Physical Controls:** 4 debounced push buttons unified across both modes: `Vol− / Prev` (hold ≥600 ms), `Vol+ / Next` (hold ≥600 ms), `Play / Pause`, and `Mode` (Radio ↔ Bluetooth).
 - **Dropout & Reconnect Hardening:** Tuned for non-PSRAM `ESP-WROOM-32` boards with a 36 KB RAM input buffer (plus BT controller RAM release in Radio Mode), Wi-Fi modem sleep disabled (`WiFi.setSleep(false)`), generous HTTP/SSL timeouts (`1.5s / 5s`), and an automatic exponential-backoff reconnect watchdog on EOF, Wi-Fi drops, or persistent slow streams.
 
 ---
@@ -35,10 +35,10 @@ Originally based on pgiacalo's [ESP32 I2S WiFi Radio](https://github.com/pgiacal
 | I2S Data Out (`I2S_DOUT`) | `25` | DAC `DIN` |
 | I2S Bit Clock (`I2S_BCLK`) | `26` | DAC `BCK` |
 | I2S Word Select (`I2S_LRC`) | `27` | DAC `LCK` / `WS` |
-| Mode Toggle (`MODE_BTN_PIN`) | `5` | Button → `GND` (switches Radio ↔ Bluetooth mode) |
-| Station / Play-Pause (`CHAN_BTN_PIN`) | `17` | Button → `GND` (Radio: next station · Bluetooth: play/pause) |
-| Volume Up (`VOL_UP_PIN`) | `16` | Button → `GND` (both modes) |
-| Volume Down (`VOL_DOWN_PIN`) | `4` | Button → `GND` (both modes) |
+| Volume Down / Prev (`VOL_DOWN_PIN`) | `4` | Button 1 → `GND` (short: Vol− · hold ≥600 ms: prev station / BT prev track) |
+| Volume Up / Next (`VOL_UP_PIN`) | `16` | Button 2 → `GND` (short: Vol+ · hold ≥600 ms: next station / BT next track) |
+| Play / Pause (`PLAY_PAUSE_PIN`) | `17` | Button 3 → `GND` (Play / Pause toggle in both modes) |
+| Mode Toggle (`MODE_BTN_PIN`) | `5` | Button 4 → `GND` (switches Radio ↔ Bluetooth mode) |
 | Status LED (`STATUS_LED_PIN`) | `2` | Onboard blue LED (blinks while connecting, solid when steady, off when idle) |
 
 ---
